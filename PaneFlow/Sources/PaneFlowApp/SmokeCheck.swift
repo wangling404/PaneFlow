@@ -6,7 +6,7 @@ import PaneFlowCore
 enum SmokeCheck {
     static var output: URL? {
         guard let i = CommandLine.arguments.firstIndex(of: "--smoke-test"), CommandLine.arguments.indices.contains(i + 1) else { return nil }
-        return URL(fileURLWithPath: CommandLine.arguments[i + 1], isDirectory: true)
+        return URL(fileURLWithPath: CommandLine.arguments[i + 1], isDirectory: true).standardizedFileURL
     }
     static let preferences: UserDefaults = output == nil ? .standard : UserDefaults(suiteName: "local.paneflow.smoke.\(ProcessInfo.processInfo.processIdentifier)")!
     @MainActor static func run(_ controller: FileWindow) async {
@@ -95,6 +95,11 @@ enum SmokeCheck {
                 check(restored.selectedTag == nil, "navigation exits tag results")
             }
             try await FunctionalRegressionCheck.run(controller, fixture: fixture, check: check)
+            try await PathRegressionCheck.run(controller, fixture: fixture, check: check)
+            try await SafetyRegressionCheck.run(controller, fixture: fixture, check: check)
+            try await FinderViewRegressionCheck.run(controller, fixture: fixture, check: check)
+            try await FinderIntegrationRegressionCheck.run(controller, fixture: fixture, check: check)
+            try await FinderOpenSearchRegressionCheck.run(controller, fixture: fixture, check: check)
             check(controller.window?.nextResponder === controller && controller.responds(to: NSSelectorFromString("newFolder:")), "window controller responder chain")
             controller.transfer([fixture.appendingPathComponent("project.json")], to: fixture.appendingPathComponent("归档"), move: true)
             while controller.isWorking { try await Task.sleep(nanoseconds: 50_000_000) }

@@ -3,7 +3,7 @@ import CryptoKit
 
 public enum FileOperationError: LocalizedError {
     case invalidName(String), collision(URL), recursiveDestination, noItems, archiveFailed(String)
-    case batchFailed(String), trashLocationUnavailable
+    case batchFailed(String), trashLocationUnavailable, undoItemChanged(URL)
     public var errorDescription: String? {
         switch self {
         case .invalidName(let name): return "文件名无效：\(name)"
@@ -13,6 +13,7 @@ public enum FileOperationError: LocalizedError {
         case .archiveFailed(let text): return "创建压缩包失败：\(text)"
         case .batchFailed(let text): return "批量重命名失败：\(text)"
         case .trashLocationUnavailable: return "文件已移入废纸篓，但系统未返回恢复路径；请在废纸篓中手动放回，无法自动撤销。"
+        case .undoItemChanged(let url): return "无法撤销：原文件已被移除或替换，未移动当前位置的其他文件：\(url.path)"
         }
     }
 }
@@ -28,7 +29,9 @@ public enum FileOperations {
     private static var fm: FileManager { .default }
     public static func validateName(_ name: String) throws {
         guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains(":"),
-              !name.contains("\0"), name.utf8.count <= 255 else { throw FileOperationError.invalidName(name) }
+              !name.contains("\0") else { throw FileOperationError.invalidName(name) }
+        // Length limits depend on the destination filesystem. A UTF-8 byte limit here rejects
+        // valid local Unicode names; the actual create/rename operation reports filesystem errors.
     }
     private static func exists(_ url: URL) -> Bool {
         // attributes also detects dangling symlinks, unlike fileExists(atPath:).
@@ -58,6 +61,7 @@ public enum FileOperations {
         let destination = directory.appendingPathComponent(source.lastPathComponent)
         try validateTransfer(source, destination: destination)
         try fm.moveItem(at: source, to: destination)
+        FileUndoRecording.capture?.record(current: destination, original: source)
         return destination
     }
     @discardableResult public static func duplicate(_ source: URL) throws -> URL {
@@ -77,9 +81,49 @@ public enum FileOperations {
         try validateName(name)
         let target = source.deletingLastPathComponent().appendingPathComponent(name)
         if target == source { return source }
-        try requireAbsent(target)
-        try fm.moveItem(at: source, to: target)
+        try moveWithoutOverwriting(source, to: target)
+        FileUndoRecording.capture?.record(current: target, original: source)
         return target
+    }
+    private static func isCaseOnlyAlias(_ source: URL, _ target: URL) -> Bool {
+        let oldName = source.lastPathComponent, newName = target.lastPathComponent
+        guard oldName != newName,
+              oldName.compare(newName, options: [.caseInsensitive]) == .orderedSame,
+              source.deletingLastPathComponent().standardizedFileURL == target.deletingLastPathComponent().standardizedFileURL,
+              FileIdentity.sameObject(source, target),
+              let names = try? fm.contentsOfDirectory(atPath: source.deletingLastPathComponent().path) else { return false }
+        // On a case-sensitive volume, two differently cased hard-link directory entries may
+        // share an inode. That is a real collision, not a spelling change of one directory entry.
+        return !names.contains(newName)
+    }
+    private static func requireRenameDestination(_ source: URL, _ target: URL) throws {
+        if exists(target) && !isCaseOnlyAlias(source, target) { throw FileOperationError.collision(target) }
+    }
+    private static func moveWithoutOverwriting(_ source: URL, to target: URL) throws {
+        if exists(target) {
+            guard isCaseOnlyAlias(source, target) else { throw FileOperationError.collision(target) }
+            // FileManager rejects case-only aliases as existing destinations. Use two non-
+            // overwriting moves, keeping the original object and a recoverable rollback path.
+            let temporary = source.deletingLastPathComponent().appendingPathComponent(".PaneFlow-rename-" + UUID().uuidString)
+            try requireAbsent(temporary)
+            try fm.moveItem(at: source, to: temporary)
+            do {
+                try requireAbsent(target)
+                try fm.moveItem(at: temporary, to: target)
+            } catch {
+                let originalError = error
+                do { try requireAbsent(source); try fm.moveItem(at: temporary, to: source) }
+                catch { throw FileOperationError.batchFailed(originalError.localizedDescription + "；恢复原名称失败，文件保留在：" + temporary.path) }
+                throw originalError
+            }
+        } else {
+            try fm.moveItem(at: source, to: target)
+        }
+    }
+    /// Undo may move across directories, or reverse a case-only rename in the same directory.
+    static func restoreMovedItem(from source: URL, to target: URL, identity: FileIdentity) throws {
+        guard identity.matches(source) else { throw FileOperationError.undoItemChanged(source) }
+        try moveWithoutOverwriting(source, to: target)
     }
     @discardableResult public static func createFolder(in directory: URL, name: String = "新建文件夹") throws -> URL {
         try validateName(name)
@@ -100,6 +144,7 @@ public enum FileOperations {
         var result: NSURL?
         try fm.trashItem(at: source, resultingItemURL: &result)
         guard let result else { throw FileOperationError.trashLocationUnavailable }
+        FileUndoRecording.capture?.record(current: result as URL, original: source)
         return result as URL
     }
     public static func setTags(_ tags: [String], for source: URL) throws {
@@ -134,7 +179,7 @@ public enum FileOperations {
             // Conservative case-folded collision check also works safely on case-insensitive APFS.
             let target = item.destination.standardizedFileURL.path.precomposedStringWithCanonicalMapping.lowercased()
             guard targets.insert(target).inserted else { throw FileOperationError.collision(item.destination) }
-            if item.source != item.destination { try requireAbsent(item.destination) }
+            if item.source != item.destination { try requireRenameDestination(item.source, item.destination) }
         }
     }
     public static func applyRename(_ plan: [RenameItem]) throws {
@@ -142,13 +187,14 @@ public enum FileOperations {
         var completed: [RenameItem] = []
         do {
             for item in plan where item.source != item.destination {
-                try fm.moveItem(at: item.source, to: item.destination)
+                try moveWithoutOverwriting(item.source, to: item.destination)
+                FileUndoRecording.capture?.record(current: item.destination, original: item.source)
                 completed.append(item)
             }
         } catch {
             var failures: [String] = []
             for item in completed.reversed() {
-                do { try requireAbsent(item.source); try fm.moveItem(at: item.destination, to: item.source) }
+                do { try moveWithoutOverwriting(item.destination, to: item.source) }
                 catch { failures.append(item.destination.path + ": " + error.localizedDescription) }
             }
             let rollback = failures.isEmpty ? "已回滚本次已完成的重命名。" : "部分回滚失败：" + failures.joined(separator: "；")

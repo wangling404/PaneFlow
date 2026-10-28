@@ -64,6 +64,9 @@ struct PaneTabState: Codable {
     var mode: Int = 0
     var filter: String? = nil
     var tag: String? = nil
+    var sort: String? = nil
+    var ascending: Bool? = nil
+    var hidden: Bool? = nil
 }
 
 enum TagColorHelper {
@@ -81,6 +84,31 @@ enum TagColorHelper {
     private static var finderColorCodes: [String: Int] = {
         (SmokeCheck.preferences.dictionary(forKey: "finder.tag.colors.v1") as? [String: Int]) ?? [:]
     }()
+    private static var taggedURLsByTag: [String: Set<URL>] = [:]
+
+    static func recordTaggedURL(_ url: URL, tags: [String]) {
+        let canonical = url.resolvingSymlinksInPath().standardizedFileURL
+        let cleanTags = Set(tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        lock.lock()
+        defer { lock.unlock() }
+        for (existingTag, var set) in taggedURLsByTag {
+            if !cleanTags.contains(existingTag) && set.remove(canonical) != nil {
+                taggedURLsByTag[existingTag] = set
+            }
+        }
+        for tag in cleanTags {
+            taggedURLsByTag[tag, default: []].insert(canonical)
+        }
+    }
+
+    static func knownURLs(for tag: String) -> [URL] {
+        let trimmed = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        lock.lock()
+        let urls = Array(taggedURLsByTag[trimmed] ?? [])
+        lock.unlock()
+        return urls
+    }
 
     static func colorForFinderCode(_ code: Int) -> NSColor? {
         switch code {
@@ -129,26 +157,35 @@ enum TagColorHelper {
         let path = url.path
         let attrName = "com.apple.metadata:_kMDItemUserTags"
         let length = getxattr(path, attrName, nil, 0, 0, XATTR_NOFOLLOW)
-        guard length > 0 else { return [] }
-        var buffer = Data(count: length)
-        let readBytes = buffer.withUnsafeMutableBytes { ptr -> Int in
-            guard let base = ptr.baseAddress else { return -1 }
-            return getxattr(path, attrName, base, length, 0, XATTR_NOFOLLOW)
-        }
-        guard readBytes > 0,
-              let rawList = try? PropertyListSerialization.propertyList(from: buffer, options: [], format: nil) as? [String] else {
-            return []
-        }
         var names: [String] = []
-        for entry in rawList {
-            let parts = entry.split(separator: "\n", omittingEmptySubsequences: false)
-            let name = String(parts.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty else { continue }
-            names.append(name)
-            if parts.count > 1, let code = Int(parts[1]), (1...7).contains(code) {
-                recordFinderColorCode(code, for: name)
+        if length > 0 {
+            var buffer = Data(count: length)
+            let readBytes = buffer.withUnsafeMutableBytes { ptr -> Int in
+                guard let base = ptr.baseAddress else { return -1 }
+                return getxattr(path, attrName, base, length, 0, XATTR_NOFOLLOW)
+            }
+            if readBytes > 0,
+               let rawList = try? PropertyListSerialization.propertyList(from: buffer, options: [], format: nil) as? [String] {
+                for entry in rawList {
+                    let parts = entry.split(separator: "\n", omittingEmptySubsequences: false)
+                    let name = String(parts.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !name.isEmpty else { continue }
+                    if !names.contains(name) { names.append(name) }
+                    if parts.count > 1, let code = Int(parts[1]), (1...7).contains(code) {
+                        recordFinderColorCode(code, for: name)
+                    }
+                }
             }
         }
+        if let resourceTags = (try? url.resourceValues(forKeys: [.tagNamesKey]))?.tagNames {
+            for raw in resourceTags {
+                let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty && !names.contains(name) {
+                    names.append(name)
+                }
+            }
+        }
+        recordTaggedURL(url, tags: names)
         return names
     }
 
@@ -219,6 +256,7 @@ enum TagColorHelper {
             return setxattr(url.path, "com.apple.metadata:_kMDItemUserTags", base, data.count, 0, XATTR_NOFOLLOW)
         }
         guard result == 0 else { throw tagAttributeError(at: url) }
+        recordTaggedURL(url, tags: clean)
     }
 
     private static func tagAttributeError(at url: URL) -> NSError {
@@ -322,11 +360,13 @@ enum TagColorHelper {
 
 final class TagDotBarView: NSView {
     private let activeTags: Set<String>
+    private let hasAnyTags: Bool
     private let onToggleTag: (String) -> Void
     private let onClearTags: () -> Void
 
-    init(activeTags: Set<String>, onToggleTag: @escaping (String) -> Void, onClearTags: @escaping () -> Void) {
+    init(activeTags: Set<String>, hasAnyTags: Bool? = nil, onToggleTag: @escaping (String) -> Void, onClearTags: @escaping () -> Void) {
         self.activeTags = activeTags
+        self.hasAnyTags = hasAnyTags ?? !activeTags.isEmpty
         self.onToggleTag = onToggleTag
         self.onClearTags = onClearTags
         super.init(frame: NSRect(x: 0, y: 0, width: 248, height: 30))
@@ -353,7 +393,7 @@ final class TagDotBarView: NSView {
             btn.toolTip = activeTags.contains(entry.name) ? "移除「\(entry.name)」标签" : "添加「\(entry.name)」标签"
             row.addArrangedSubview(btn)
         }
-        if !activeTags.isEmpty {
+        if hasAnyTags {
             let clearBtn = NSButton(image: NSImage(systemSymbolName: "xmark.circle", accessibilityDescription: "清除标签")!, target: self, action: #selector(clearClicked))
             clearBtn.isBordered = false
             clearBtn.toolTip = "清除所有标签"
@@ -540,8 +580,14 @@ final class PaneTabButton: NSButton {
     var onDuplicate: (() -> Void)?
     var onNewTabRight: (() -> Void)?
     var onCopyPath: (() -> Void)?
+    var targetDirectoryURL: URL?
+    var onDropURLs: (([URL], URL, Bool) -> Void)?
+    var preservesImageColor = false
 
     private let closeButton = NSButton()
+    private var isDropTargeted = false {
+        didSet { needsDisplay = true }
+    }
     private var isHovered = false {
         didSet {
             updateCloseButtonVisibility()
@@ -576,6 +622,7 @@ final class PaneTabButton: NSButton {
         wantsLayer = true
         layer?.cornerRadius = 6.5
         heightAnchor.constraint(equalToConstant: 24).isActive = true
+        registerForDraggedTypes([.fileURL])
 
         let xImage = NSImage(systemSymbolName: "xmark", accessibilityDescription: "关闭标签页")
         let config = NSImage.SymbolConfiguration(pointSize: 8.5, weight: .bold)
@@ -651,7 +698,13 @@ final class PaneTabButton: NSButton {
 
     override func draw(_ dirtyRect: NSRect) {
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 1), xRadius: 6.5, yRadius: 6.5)
-        if state == .on {
+        if isDropTargeted {
+            NSColor.controlAccentColor.withAlphaComponent(0.24).setFill()
+            path.fill()
+            NSColor.controlAccentColor.setStroke()
+            path.lineWidth = 1.5
+            path.stroke()
+        } else if state == .on {
             NSColor.controlAccentColor.withAlphaComponent(0.15).setFill()
             path.fill()
             NSColor.controlAccentColor.withAlphaComponent(0.35).setStroke()
@@ -667,12 +720,16 @@ final class PaneTabButton: NSButton {
 
         let iconRect = NSRect(x: 7, y: (bounds.height - 13) / 2, width: 13, height: 13)
         if let img = image {
-            let tinted = img.copy() as? NSImage ?? img
-            tinted.lockFocus()
-            (state == .on ? NSColor.controlAccentColor : NSColor.secondaryLabelColor).set()
-            NSRect(origin: .zero, size: tinted.size).fill(using: .sourceAtop)
-            tinted.unlockFocus()
-            tinted.draw(in: iconRect)
+            if preservesImageColor {
+                img.draw(in: iconRect)
+            } else {
+                let tinted = img.copy() as? NSImage ?? img
+                tinted.lockFocus()
+                (state == .on ? NSColor.controlAccentColor : NSColor.secondaryLabelColor).set()
+                NSRect(origin: .zero, size: tinted.size).fill(using: .sourceAtop)
+                tinted.unlockFocus()
+                tinted.draw(in: iconRect)
+            }
         }
 
         let cleanTitle = title.trimmingCharacters(in: .whitespaces)
@@ -749,6 +806,37 @@ final class PaneTabButton: NSButton {
     @objc private func duplicateAction() { onDuplicate?() }
     @objc private func newTabRightAction() { onNewTabRight?() }
     @objc private func copyPathAction() { onCopyPath?() }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard let targetDirectoryURL, onDropURLs != nil else { return [] }
+        let op = DropPolicy.operation(sender, destination: targetDirectoryURL)
+        isDropTargeted = !op.isEmpty
+        return op
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard let targetDirectoryURL, onDropURLs != nil else {
+            isDropTargeted = false
+            return []
+        }
+        let op = DropPolicy.operation(sender, destination: targetDirectoryURL)
+        isDropTargeted = !op.isEmpty
+        return op
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        isDropTargeted = false
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        isDropTargeted = false
+        guard let targetDirectoryURL, let onDropURLs else { return false }
+        let urls = DropPolicy.fileURLs(sender)
+        let op = DropPolicy.operation(sender, destination: targetDirectoryURL)
+        guard !urls.isEmpty, !op.isEmpty else { return false }
+        onDropURLs(urls, targetDirectoryURL, op == .move)
+        return true
+    }
 }
 
 /// System icons are fetched asynchronously and cached for applications, packages, folders, and files.
@@ -821,6 +909,7 @@ final class WorkspaceTabButton: NSButton {
     var onRename: (() -> Void)?
     var onDuplicate: (() -> Void)?
     var onNewWorkspace: (() -> Void)?
+    var onBuildDefaultLayoutSubmenu: (() -> NSMenu)?
 
     let closeButton = NSButton()
     private var isHovered = false {
@@ -993,6 +1082,13 @@ final class WorkspaceTabButton: NSButton {
         add.target = self
         add.image = NSImage(systemSymbolName: "plus.rectangle.on.rectangle", accessibilityDescription: nil)
         menu.addItem(add)
+
+        if let submenu = onBuildDefaultLayoutSubmenu?() {
+            let defaultLayoutItem = NSMenuItem(title: "新建工作区默认布局", action: nil, keyEquivalent: "")
+            defaultLayoutItem.image = NSImage(systemSymbolName: "rectangle.grid.2x2", accessibilityDescription: nil)
+            defaultLayoutItem.submenu = submenu
+            menu.addItem(defaultLayoutItem)
+        }
 
         let duplicate = NSMenuItem(title: "复制此工作区", action: #selector(duplicateWorkspace), keyEquivalent: "")
         duplicate.target = self

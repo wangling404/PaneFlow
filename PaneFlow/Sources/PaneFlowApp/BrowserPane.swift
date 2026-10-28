@@ -44,8 +44,31 @@ private final class GalleryPreviewView: QLPreviewView {
 final class AddressFieldEditor: NSTextView {
     var onDidPasteText: ((String) -> Void)?
 
-    override func paste(_ sender: Any?) {
-        super.paste(sender)
+    override func paste(_ sender: Any?) { paste(from: .general) }
+
+    func paste(from pasteboard: NSPasteboard) {
+        if let raw = pasteboard.string(forType: .string), !raw.isEmpty {
+            if PathInput.isCompletePath(raw) {
+                self.string = raw
+                self.setSelectedRange(NSRange(location: 0, length: (raw as NSString).length))
+                DispatchQueue.main.async { [weak self] in
+                    self?.onDidPasteText?(raw)
+                }
+                return
+            }
+        } else if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+                  let firstURL = urls.first {
+            let path = firstURL.path
+            self.string = path
+            self.setSelectedRange(NSRange(location: 0, length: (path as NSString).length))
+            DispatchQueue.main.async { [weak self] in
+                self?.onDidPasteText?(path)
+            }
+            return
+        }
+        // Read the supplied board even for normal text insertion; tests must never fall back to
+        // the user's general clipboard, and partial paths retain the normal editing behavior.
+        _ = readSelection(from: pasteboard)
         let currentText = self.string
         DispatchQueue.main.async { [weak self] in
             self?.onDidPasteText?(currentText)
@@ -95,9 +118,12 @@ final class AddressTextField: NSTextField {
 
     override func mouseDown(with event: NSEvent) {
         let wasFirstResponder = (window?.firstResponder as? NSView)?.isDescendant(of: self) == true
-        super.mouseDown(with: event)
         if !wasFirstResponder {
             onFocusAddress?()
+        }
+        super.mouseDown(with: event)
+        if !wasFirstResponder {
+            currentEditor()?.selectAll(nil)
             DispatchQueue.main.async { [weak self] in
                 self?.currentEditor()?.selectAll(nil)
             }
@@ -110,6 +136,7 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
     var onActivate: ((BrowserPane) -> Void)?
     var onDirectoryChange: ((URL) -> Void)?
     var onAction: ((String, BrowserPane) -> Void)?
+    var onOpenFiles: (([URL]) -> Void)?
     var onDropURLs: (([URL], URL, Bool) -> Void)?
     var selectedURLs: [URL] {
         if mode == 1 { return icons.selectionIndexPaths.sorted { $0.item < $1.item }.compactMap { visible.indices.contains($0.item) ? visible[$0.item].url : nil } }
@@ -132,8 +159,8 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
     var onTagsDiscovered: (([String]) -> Void)?
     private var entries: [FileEntry] = []
     private var visible: [FileEntry] = []
-    private var history: [URL] = []
-    private var forward: [URL] = []
+    private(set) var history: [URL] = []
+    private(set) var forward: [URL] = []
     private var scanTask: Task<Void, Never>?
     private var filterTask: Task<Void, Never>?
     private var generation = UUID()
@@ -141,7 +168,11 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
     private(set) var hidden = false
     private var sort: FileSort = .name
     private var ascending = true
-    private var pendingSelectURL: URL?
+    private var pendingRestoredSelection: Set<URL>?
+    private var restoringSelection = false
+    private var updatingSortIndicator = false
+    private var selectionRevision = 0
+    var pendingSelectURL: URL?
     private var handlingPathReturn = false
     private let table = FileTable()
     private let tableScroll = NSScrollView()
@@ -178,6 +209,9 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
         history = selected.history.map { URL(fileURLWithPath: $0) }
         forward = selected.forward.map { URL(fileURLWithPath: $0) }
         selectedTag = selected.tag
+        sort = selected.sort.flatMap(FileSort.init(rawValue:)) ?? .name
+        ascending = selected.ascending ?? true
+        hidden = selected.hidden ?? false
         mode = selected.tag != nil && selected.mode == 2 ? 0 : min(max(0, selected.mode), 3)
         super.init(nibName: nil, bundle: nil)
     }
@@ -327,13 +361,16 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
         icons.collectionViewLayout = flow; icons.dataSource = self; icons.delegate = self; icons.isSelectable = true; icons.allowsMultipleSelection = true
         icons.register(FileIconItem.self, forItemWithIdentifier: NSUserInterfaceItemIdentifier("file"))
         icons.setDraggingSourceOperationMask([.copy, .move], forLocal: false)
+        icons.setDraggingSourceOperationMask([.copy, .move], forLocal: true)
         icons.registerForDraggedTypes([.fileURL])
+        icons.dropTarget = { [weak self] point in
+            guard let self else { return nil }
+            if let index = self.icons.indexPathForItem(at: point)?.item, self.visible.indices.contains(index),
+               self.visible[index].isDirectory, !self.visible[index].isPackage { return self.visible[index].url }
+            return self.selectedTag == nil ? self.currentURL : nil
+        }
         icons.onDrop = { [weak self] urls, point, move in
-            guard let self else { return }
-            let index = self.icons.indexPathForItem(at: point)?.item
-            let target: URL
-            if let index, self.visible.indices.contains(index), self.visible[index].isDirectory && !self.visible[index].isPackage { target = self.visible[index].url }
-            else { target = self.currentURL }
+            guard let self, let target = self.icons.dropTarget?(point) else { return }
             self.onDropURLs?(urls, target, move)
         }
         icons.onActivate = table.onActivate
@@ -351,6 +388,11 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
             self.updateGallery()
         }
         columns.onActivate = table.onActivate
+        columns.onUserLocationChange = { [weak self] url in
+            guard let self, FileSelection.key(url) != FileSelection.key(self.currentURL) else { return }
+            self.history.append(self.currentURL)
+            self.forward.removeAll()
+        }
         columns.onLocationChange = { [weak self] url in
             guard let self else { return }
             self.currentURL = url; self.saveCurrentTab(); self.rebuildTabs(); self.onTabsChanged?()
@@ -360,9 +402,19 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
             self.updateHeaderFolderIcon(for: url)
             self.onDirectoryChange?(url)
         }
-        columns.onOpenFile = { url in NSWorkspace.shared.open(url) }
+        columns.onOpenFile = { [weak self] url in self?.openItems([url]) }
+        columns.onNavigateFolder = { [weak self] url in self?.navigate(url) }
         columns.onOpenInNewTab = { [weak self] url in self?.newTab(url) }
-        columns.onAction = { [weak self] action in guard let self else { return }; if action == "quickLook" { self.quickLook() } else { self.onAction?(action, self) } }
+        columns.onAction = { [weak self] action in
+            guard let self else { return }
+            if action == "quickLook" { self.quickLook() }
+            else if action == "goUp" { self.goUp() }
+            else { self.onAction?(action, self) }
+        }
+        columns.onDropURLs = { [weak self] urls, target, move in
+            guard let self else { return }
+            self.onActivate?(self); self.onDropURLs?(urls, target, move)
+        }
         let columnsMenu = NSMenu(); columnsMenu.autoenablesItems = false; columnsMenu.delegate = self
         columns.menuTemplate = columnsMenu
 
@@ -413,6 +465,7 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
         for child in [tabScroll, headerSurface, content, bottom] { child.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
         footer.widthAnchor.constraint(equalTo: bottom.widthAnchor, constant: -20).isActive = true
         bottom.edgeInsets = NSEdgeInsets(top: 3, left: 10, bottom: 4, right: 10)
+        updateSortIndicator()
         setActive(false)
         if mode != 0 {
             modePicker.selectItem(at: mode); modeChanged()
@@ -477,7 +530,7 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
 
     private func saveCurrentTab() {
         guard tabs.indices.contains(selectedTab) else { return }
-        tabs[selectedTab] = PaneTabState(path: currentURL.path, history: history.map(\.path), forward: forward.map(\.path), mode: mode, filter: isViewLoaded ? filter.stringValue : tabs[selectedTab].filter, tag: selectedTag)
+        tabs[selectedTab] = PaneTabState(path: currentURL.path, history: history.map(\.path), forward: forward.map(\.path), mode: mode, filter: isViewLoaded ? filter.stringValue : tabs[selectedTab].filter, tag: selectedTag, sort: sort.rawValue, ascending: ascending, hidden: hidden)
     }
     func tabSnapshot() -> [PaneTabState] { saveCurrentTab(); return tabs }
 
@@ -547,11 +600,17 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
         currentURL = URL(fileURLWithPath: tab.path)
         history = tab.history.map { URL(fileURLWithPath: $0) }
         forward = tab.forward.map { URL(fileURLWithPath: $0) }
+        sort = tab.sort.flatMap(FileSort.init(rawValue:)) ?? .name
+        ascending = tab.ascending ?? true
+        hidden = tab.hidden ?? false
+        pendingRestoredSelection = []
         filter.stringValue = tab.filter ?? ""
         selectedTag = tab.tag
         let restoredMode = tab.tag != nil && tab.mode == 2 ? 0 : min(max(tab.mode, 0), 3)
         let previousMode = mode
         if isViewLoaded {
+            restoreVisibleSelection([])
+            updateSortIndicator()
             modePicker.selectItem(at: restoredMode); modeChanged()
             if previousMode != 2 && mode != 2 { refresh() }
         } else { mode = restoredMode }
@@ -572,8 +631,15 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
         tabBar.arrangedSubviews.forEach { tabBar.removeArrangedSubview($0); $0.removeFromSuperview() }
         for (index, tab) in tabs.enumerated() {
             let folderName = URL(fileURLWithPath: tab.path).lastPathComponent.isEmpty ? "/" : URL(fileURLWithPath: tab.path).lastPathComponent
-            let button = PaneTabButton(title: " " + folderName, target: self, action: #selector(tabPressed(_:)))
-            button.image = NSImage(systemSymbolName: index == selectedTab ? "folder.fill" : "folder", accessibilityDescription: nil)
+            let tabTitle = (tab.tag?.isEmpty == false) ? " 标签：\(tab.tag!)" : " " + folderName
+            let button = PaneTabButton(title: tabTitle, target: self, action: #selector(tabPressed(_:)))
+            if let tag = tab.tag, !tag.isEmpty {
+                button.image = TagColorHelper.dotImage(for: tag, diameter: 10)
+                button.preservesImageColor = true
+            } else {
+                button.image = NSImage(systemSymbolName: index == selectedTab ? "folder.fill" : "folder", accessibilityDescription: nil)
+                button.preservesImageColor = false
+            }
             button.imagePosition = .imageLeading
             button.tag = index
             button.state = index == selectedTab ? .on : .off
@@ -586,6 +652,14 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(tab.path, forType: .string)
                 self?.status.stringValue = "✓ 已拷贝标签页路径：\(tab.path)"
+            }
+            if tab.tag == nil {
+                button.targetDirectoryURL = URL(fileURLWithPath: tab.path)
+                button.onDropURLs = { [weak self] urls, destination, move in
+                    guard let self else { return }
+                    self.onActivate?(self)
+                    self.onDropURLs?(urls, destination, move)
+                }
             }
             if tabs.count > 1 {
                 button.onClose = { [weak self] in self?.onActivate?(self!); self?.closeTab(index) }
@@ -615,18 +689,117 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
         stopTagSearch()
         let next = url.standardizedFileURL
         if record && next != currentURL { history.append(currentURL); forward.removeAll() }
+        pendingRestoredSelection = []
         currentURL = next; filter.stringValue = ""; saveCurrentTab(); rebuildTabs(); onDirectoryChange?(next); onTabsChanged?()
         if isViewLoaded { refresh() }
     }
     func goBack() { guard let u = history.popLast() else { return }; forward.append(currentURL); changeDirectory(u, record: false) }
     func goForward() { guard let u = forward.popLast() else { return }; history.append(currentURL); changeDirectory(u, record: false) }
-    func goUp() { navigate(currentURL.deletingLastPathComponent()) }
-    func toggleHidden() { hidden.toggle(); refresh() }
+    func goUp() {
+        if selectedTag != nil {
+            navigate(currentURL)
+        } else {
+            navigate(currentURL.deletingLastPathComponent())
+        }
+    }
+    func toggleHidden() { hidden.toggle(); saveCurrentTab(); onTabsChanged?(); refresh() }
+
+    var displayedAddressURL: URL {
+        guard selectedTag != nil else { return currentURL }
+        let selected = selectedURLs
+        let resultURLs = (visible.isEmpty ? entries : visible).map(\.url)
+        let items = selected.isEmpty ? resultURLs : selected
+        // A tag result is an item in the listing, not the directory being browsed.
+        // For example, a listed Documents/work folder belongs to Documents.
+        let parents = items.map { $0.deletingLastPathComponent() }
+        return Self.commonDirectory(for: parents) ?? currentURL
+    }
+
+    /// A virtual tag listing only has a writable location when its results share one folder.
+    var contextDirectoryURL: URL? {
+        guard selectedTag != nil else { return currentURL }
+        let selection = selectedURLs
+        let urls = selection.isEmpty ? visible.map(\.url) : selection
+        guard let first = urls.first?.deletingLastPathComponent(),
+              urls.allSatisfy({ DropPolicy.canonical($0.deletingLastPathComponent()) == DropPolicy.canonical(first) }) else { return nil }
+        return first
+    }
+
+    var onContextOperationNotice: ((String) -> Void)?
+    var filePasteboard: NSPasteboard = .general
+    var defaultFolderAppSetter: ((Bool, @escaping (Bool) -> Void) -> Void)?
+    private(set) var lastTagMutationReport: TagMutationReport?
+
+    @discardableResult
+    func requireContextDirectory() -> URL? {
+        guard let directory = contextDirectoryURL else {
+            reportContextNotice("无法确定目标目录：结果来自多个文件夹或没有结果，请先进入目标文件夹。")
+            return nil
+        }
+        return directory
+    }
+
+    func reportContextNotice(_ message: String) {
+        status.stringValue = message
+        status.toolTip = message
+        onContextOperationNotice?(message)
+    }
+
+    /// Resolve once for toolbar buttons and context-menu application submenus.
+    var targetDirectoryForTerminal: URL {
+        if selectedURLs.count == 1, let first = selectedURLs.first,
+           let values = try? first.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey]),
+           values.isDirectory == true && values.isPackage != true {
+            return first
+        }
+        let target = displayedAddressURL
+        if let values = try? target.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey]),
+           values.isDirectory == true && values.isPackage != true {
+            return target
+        }
+        return target.deletingLastPathComponent()
+    }
+
+    var targetURLsForEditor: [URL] {
+        let selection = selectedURLs
+        return selection.isEmpty ? [displayedAddressURL] : selection
+    }
+
+    static func commonDirectory(for urls: [URL]) -> URL? {
+        guard let first = urls.first else { return nil }
+        var commonComponents = first.standardizedFileURL.pathComponents
+        for url in urls.dropFirst() {
+            let components = url.standardizedFileURL.pathComponents
+            let limit = min(commonComponents.count, components.count)
+            var matchCount = 0
+            while matchCount < limit && commonComponents[matchCount] == components[matchCount] {
+                matchCount += 1
+            }
+            commonComponents = Array(commonComponents.prefix(matchCount))
+            if commonComponents.isEmpty { return nil }
+        }
+        let path = NSString.path(withComponents: commonComponents)
+        return path.isEmpty ? nil : URL(fileURLWithPath: path, isDirectory: true)
+    }
+
+    func updateAddressFieldForCurrentContext() {
+        guard isViewLoaded else { return }
+        let targetURL = displayedAddressURL
+        if pathField.currentEditor() == nil {
+            pathField.stringValue = targetURL.path
+        }
+        if selectedTag != nil {
+            onDirectoryChange?(targetURL)
+        }
+    }
 
     private func handleAddressFieldFocused() {
         onActivate?(self)
-        let currentPath = currentURL.path
+        let currentPath = displayedAddressURL.path
         pathField.stringValue = currentPath
+        if let editor = pathField.currentEditor() {
+            editor.string = currentPath
+        }
         view.effectiveAppearance.performAsCurrentDrawingAppearance {
             addressBarContainer.layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
             addressBarContainer.layer?.borderWidth = 1.5
@@ -637,12 +810,9 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
     }
 
     private func handleAddressFieldPasted(_ pastedText: String) {
-        let candidate = pastedText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !candidate.isEmpty else { return }
-        pathField.stringValue = candidate
-        if candidate != currentURL.path {
-            _ = enterDirectoryPath(candidate)
-        }
+        guard !pastedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        pathField.stringValue = pastedText
+        _ = enterDirectoryPath(pastedText)
     }
 
     private func flashCopyInlineIcon() {
@@ -661,7 +831,7 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
     }
 
     func cancelPathEditing() {
-        pathField.stringValue = selectedTag.map { "标签：\($0) · \(currentURL.path)" } ?? currentURL.path
+        pathField.stringValue = displayedAddressURL.path
         view.effectiveAppearance.performAsCurrentDrawingAppearance {
             addressBarContainer.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.05).cgColor
             addressBarContainer.layer?.borderWidth = 0.5
@@ -688,14 +858,23 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
         heading.stringValue = url.lastPathComponent.isEmpty ? "/" : url.lastPathComponent
         updateHeaderFolderIcon(for: url)
         if mode == 2 {
+            let refreshColumns = pendingSelectURL == nil && pendingRestoredSelection == nil
+                && columns.directoryURL.map(FileSelection.key) == FileSelection.key(url)
+            let selection = pendingSelectURL.map { Set([FileSelection.key($0)]) }
+                ?? pendingRestoredSelection ?? Set(selectedURLs.map(FileSelection.key))
+            pendingSelectURL = nil
+            pendingRestoredSelection = nil
             entries = []; visible = []; spinner.stopAnimation(nil)
-            columns.showHidden = hidden; columns.sort = sort; columns.ascending = ascending; columns.open(url)
+            columns.showHidden = hidden; columns.sort = sort; columns.ascending = ascending
+            if refreshColumns { columns.refresh() }
+            else { columns.open(url, selecting: selection) }
             columns.setFilter(filter.stringValue)
             status.stringValue = "分栏 · 单击文件夹向右展开（⌘+双击文件夹在新标签页打开）"; return
         }
-        let oldSelection = pendingSelectURL.map { Set([$0]) } ?? Set(selectedURLs.map(\.standardizedFileURL))
-        pendingSelectURL = nil
-        entries = []; visible = []; reloadViews()
+        let oldSelection = pendingSelectURL.map { Set([FileSelection.key($0)]) }
+            ?? pendingRestoredSelection ?? Set(selectedURLs.map(FileSelection.key))
+        pendingRestoredSelection = oldSelection
+        entries = []; visible = []; reloadViews(preserving: [])
         status.stringValue = "正在读取目录…"; spinner.startAnimation(nil)
         scanTask = Task { [weak self] in
             do {
@@ -711,11 +890,8 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
                     }
                 }
                 self.onTagsDiscovered?(Array(Set(result.flatMap(\.tags))))
-                self.applyFilter()
-                let selected = IndexSet(self.visible.indices.filter { oldSelection.contains(self.visible[$0].url.standardizedFileURL) })
-                self.table.selectRowIndexes(selected, byExtendingSelection: false)
-                if let firstRow = selected.first { self.table.scrollRowToVisible(firstRow) }
-                self.icons.selectionIndexPaths = Set(selected.map { IndexPath(item: $0, section: 0) })
+                // Filtering may finish asynchronously; restore after the final visible list exists.
+                self.applyFilter(preserving: oldSelection)
                 let panePrefix = self.totalPanes > 1 ? "第 \(self.paneIndex + 1)/\(self.totalPanes) 栏 · " : ""
                 self.status.stringValue = "\(panePrefix)\(result.count) 项\(showHidden ? " · 显示隐藏项目" : "")"
                 self.spinner.stopAnimation(nil)
@@ -727,25 +903,42 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
         }
     }
 
-    private func applyFilter() {
+    private func applyFilter(preserving selection: Set<URL>? = nil) {
         filterTask?.cancel()
         let query = filter.stringValue, source = entries, token = generation
         if mode == 2 { columns.setFilter(query); return }
+        let wanted = selection ?? pendingRestoredSelection ?? Set(selectedURLs.map(FileSelection.key))
+        let selectionRevision = self.selectionRevision
+        pendingRestoredSelection = wanted
         let panePrefix = totalPanes > 1 ? "第 \(paneIndex + 1)/\(totalPanes) 栏 · " : ""
-        if query.isEmpty { visible = source; reloadViews(); status.stringValue = "\(panePrefix)\(visible.count) 项\(hidden ? " · 显示隐藏项目" : "")"; return }
+        if query.isEmpty {
+            visible = source
+            reloadViews(preserving: wanted)
+            pendingRestoredSelection = nil
+            pendingSelectURL = nil
+            updateAddressFieldForCurrentContext()
+            status.stringValue = "\(panePrefix)\(visible.count) 项\(hidden ? " · 显示隐藏项目" : "")"
+            return
+        }
         filterTask = Task { [weak self] in
             let result = await Task.detached(priority: .userInitiated) { source.filter { $0.name.localizedCaseInsensitiveContains(query) } }.value
             guard let self, !Task.isCancelled, self.generation == token, self.filter.stringValue == query else { return }
             let prefix = self.totalPanes > 1 ? "第 \(self.paneIndex + 1)/\(self.totalPanes) 栏 · " : ""
-            self.visible = result; self.reloadViews(); self.status.stringValue = "\(prefix)\(result.count) / \(source.count) 项"
+            let finalSelection = self.selectionRevision == selectionRevision ? wanted : Set(self.selectedURLs.map(FileSelection.key))
+            self.visible = result
+            self.reloadViews(preserving: finalSelection)
+            self.pendingRestoredSelection = nil
+            self.pendingSelectURL = nil
+            self.updateAddressFieldForCurrentContext()
+            self.status.stringValue = "\(prefix)\(result.count) / \(source.count) 项"
         }
     }
     func controlTextDidChange(_ obj: Notification) { if obj.object as AnyObject? === filter { applyFilter() } }
     func controlTextDidBeginEditing(_ obj: Notification) { onActivate?(self) }
     func controlTextDidEndEditing(_ obj: Notification) {
         if obj.object as AnyObject? === pathField, !handlingPathReturn {
-            let input = pathField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !input.isEmpty, input != currentURL.path, enterDirectoryPath(input) {
+            let input = pathField.stringValue
+            if !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, input != displayedAddressURL.path, enterDirectoryPath(input) {
                 return
             }
             cancelPathEditing()
@@ -775,27 +968,23 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
     @objc private func reloadPressed() { onActivate?(self); refresh() }
 
     func enterDirectoryPath(_ text: String) -> Bool {
-        var cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if (cleaned.hasPrefix("\"") && cleaned.hasSuffix("\"")) || (cleaned.hasPrefix("'") && cleaned.hasSuffix("'")), cleaned.count >= 2 {
-            cleaned = String(cleaned.dropFirst().dropLast())
-        }
-        guard !cleaned.isEmpty else { return false }
-        let url: URL
-        if cleaned.hasPrefix("file://"), let parsed = URL(string: cleaned), parsed.isFileURL {
-            url = parsed
-        } else {
-            let unescaped = cleaned.replacingOccurrences(of: "\\ ", with: " ")
-            let value = (unescaped as NSString).expandingTildeInPath
-            url = value.hasPrefix("/") ? URL(fileURLWithPath: value) : currentURL.appendingPathComponent(value)
+        guard let url = PathInput.existingURL(from: text, relativeTo: currentURL) else {
+            if let tag = PathInput.tagName(from: text) {
+                showTag(tag)
+                cancelPathEditing()
+                focusFiles()
+                return true
+            }
+            return false
         }
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else { return false }
         let isPkg = (try? url.resourceValues(forKeys: [.isPackageKey]).isPackage) ?? false
         if isDirectory.boolValue && !isPkg {
-            navigate(url)
+            navigate(URL(fileURLWithPath: url.path, isDirectory: true))
         } else {
-            pendingSelectURL = url.standardizedFileURL
-            navigate(url.deletingLastPathComponent())
+            pendingSelectURL = URL(fileURLWithPath: url.path, isDirectory: isDirectory.boolValue).standardizedFileURL
+            navigate(URL(fileURLWithPath: url.path).deletingLastPathComponent())
         }
         cancelPathEditing()
         focusFiles()
@@ -805,8 +994,8 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
     @objc private func pathEntered() {
         handlingPathReturn = true
         defer { handlingPathReturn = false }
-        let input = pathField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if input.isEmpty {
+        let input = pathField.stringValue
+        if input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             cancelPathEditing()
             return
         }
@@ -821,15 +1010,19 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
     }
 
     @objc private func copyCurrentPath(_ sender: Any?) {
+        copyCurrentPath(to: .general)
+    }
+    func copyCurrentPath(to pasteboard: NSPasteboard) {
         onActivate?(self)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(currentURL.path, forType: .string)
+        let targetPath = displayedAddressURL.path
+        pasteboard.clearContents()
+        pasteboard.setString(targetPath, forType: .string)
         flashCopyInlineIcon()
-        status.stringValue = "✓ 已拷贝路径：\(currentURL.path)"
+        status.stringValue = "✓ 已拷贝路径：\(targetPath)"
     }
     @objc private func copyEscapedCurrentPath(_ sender: Any?) {
         onActivate?(self)
-        let escaped = Self.shellEscaped(currentURL.path)
+        let escaped = Self.shellEscaped(displayedAddressURL.path)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(escaped, forType: .string)
         status.stringValue = "✓ 已拷贝终端转义路径：\(escaped)"
@@ -918,25 +1111,39 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
         tabBar.arrangedSubviews.forEach { $0.needsDisplay = true }
     }
 
+    func openSelected() {
+        openSelection()
+    }
+
     @objc private func openSelection() {
         onActivate?(self)
-        guard let url = selectedURLs.first else { return }
-        let isCmd = NSApp.currentEvent?.modifierFlags.contains(.command) == true
-        if let item = visible.first(where: { $0.url == url }), item.isDirectory && !item.isPackage {
-            if isCmd { newTab(item.url) } else { navigate(item.url) }
-        } else if mode == 2 {
-            columns.openSelection()
-        } else {
-            NSWorkspace.shared.open(url)
+        openItems(selectedURLs, inNewTabs: FileOpenGesture.requestsNewTab(NSApp.currentEvent))
+    }
+
+    func openItems(_ urls: [URL], inNewTabs: Bool = false) {
+        guard !urls.isEmpty else { return }
+        // Capture all targets before opening folders changes the current tab and its selection.
+        let items = urls.map { url -> (URL, Bool) in
+            let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
+            return (url, values?.isDirectory == true && values?.isPackage != true)
+        }
+        let files = items.filter { !$0.1 }.map { $0.0 }
+        if !files.isEmpty {
+            if let onOpenFiles { onOpenFiles(files) }
+            else {
+                let failed = files.filter { !NSWorkspace.shared.open($0) }
+                if !failed.isEmpty { status.stringValue = "无法打开：" + failed.map(\.lastPathComponent).joined(separator: "、") }
+            }
+        }
+        for (url, isFolder) in items where isFolder {
+            if inNewTabs || items.count > 1 { newTab(url) }
+            else { navigate(url) }
         }
     }
 
     private func openSelectionInNewTab() {
         onActivate?(self)
-        guard let url = selectedURLs.first,
-              let item = visible.first(where: { $0.url == url }),
-              item.isDirectory && !item.isPackage else { return }
-        newTab(item.url)
+        openItems(selectedURLs, inNewTabs: true)
     }
 
     // MARK: - Rich Context Menu
@@ -995,7 +1202,8 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
     func menuWillOpen(_ menu: NSMenu) {
         menu.removeAllItems()
         let selection = selectedURLs
-        let canPaste = NSPasteboard.general.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+        let clipboardHasFiles = filePasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+        let canPaste = selectedTag == nil && clipboardHasFiles
 
         if !selection.isEmpty {
             let singleURL = selection.count == 1 ? selection[0] : nil
@@ -1005,10 +1213,13 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
             }()
 
             // 1. Top Quick Tag Color Bar
-            let existingTags = Set(selection.flatMap { (try? $0.resourceValues(forKeys: [.tagNamesKey]).tagNames) ?? [] })
+            let existingTags = selection.reduce(into: Set((try? selection[0].resourceValues(forKeys: [.tagNamesKey]).tagNames) ?? [])) { common, url in
+                common.formIntersection((try? url.resourceValues(forKeys: [.tagNamesKey]).tagNames) ?? [])
+            }
             let tagBarItem = NSMenuItem()
             tagBarItem.view = TagDotBarView(
                 activeTags: existingTags,
+                hasAnyTags: selection.contains { !((try? $0.resourceValues(forKeys: [.tagNamesKey]).tagNames) ?? []).isEmpty },
                 onToggleTag: { [weak self] tagName in self?.toggleQuickTag(tagName, for: selection) },
                 onClearTags: { [weak self] in self?.clearQuickTags(for: selection) }
             )
@@ -1037,9 +1248,22 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
             // 3. Edit & Path Copy Section
             menu.addItem(makeMenuItem(title: "拷贝", action: "copy", symbol: "doc.on.doc", key: "c", mask: [.command]))
             menu.addItem(makeMenuItem(title: "剪切", action: "cut", symbol: "scissors", key: "x", mask: [.command]))
+            if isSingleFolder, let folderURL = singleURL {
+                let pasteIntoFolderItem = makeMenuItem(title: "粘贴到「\(folderURL.lastPathComponent)」", action: "pasteIntoSelectedFolder", symbol: "folder.badge.plus")
+                pasteIntoFolderItem.isEnabled = clipboardHasFiles
+                menu.addItem(pasteIntoFolderItem)
+
+                let moveIntoFolderItem = makeMenuItem(title: "移动剪贴板文件到「\(folderURL.lastPathComponent)」", action: "movePasteIntoSelectedFolder", symbol: "arrow.right.doc.on.clipboard")
+                moveIntoFolderItem.isEnabled = clipboardHasFiles
+                menu.addItem(moveIntoFolderItem)
+            }
             let pasteItem = makeMenuItem(title: "粘贴到当前目录", action: "paste", symbol: "doc.on.clipboard", key: "v", mask: [.command])
             pasteItem.isEnabled = canPaste
             menu.addItem(pasteItem)
+
+            let movePasteItem = makeMenuItem(title: "移动剪贴板文件到此处", action: "movePaste", symbol: "arrow.right.doc.on.clipboard", key: "v", mask: [.command, .option])
+            movePasteItem.isEnabled = canPaste
+            menu.addItem(movePasteItem)
 
             let copyPathItem = makeMenuItem(title: "拷贝文件路径", action: "copyPath", symbol: "link", key: "c", mask: [.command, .option])
             menu.addItem(copyPathItem)
@@ -1055,14 +1279,13 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
             menu.addItem(.separator())
 
             // 4. Terminal & Editor Section
-            let targetDir = isSingleFolder ? selection[0] : currentURL
             let termItem = makeMenuItem(title: isSingleFolder ? "在「\(selection[0].lastPathComponent)」打开终端" : "在此处打开终端", action: "terminal", symbol: "terminal")
-            termItem.submenu = buildPaneTerminalSubmenu(targetDirectory: targetDir)
+            termItem.submenu = buildPaneTerminalSubmenu(targetDirectory: targetDirectoryForTerminal)
             menu.addItem(termItem)
 
             let editorTitle = selection.count == 1 ? "用编辑器打开「\(selection[0].lastPathComponent)」" : "用编辑器打开所选项目"
             let editorItem = makeMenuItem(title: editorTitle, action: "editor", symbol: "chevron.left.forwardslash.chevron.right")
-            editorItem.submenu = buildPaneEditorSubmenu(targets: selection)
+            editorItem.submenu = buildPaneEditorSubmenu(targets: targetURLsForEditor)
             menu.addItem(editorItem)
 
             let revealItem = makeMenuItem(title: "在访达中打开", action: "reveal", symbol: "folder")
@@ -1088,13 +1311,16 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
             menu.addItem(trashItem)
         } else {
             // Empty-Area Directory Context Menu
-            menu.addItem(makeMenuItem(title: "新建文件夹…", action: "newFolder", symbol: "folder.badge.plus", key: "n", mask: [.command, .shift]))
+            let newFolder = makeMenuItem(title: "新建文件夹…", action: "newFolder", symbol: "folder.badge.plus", key: "n", mask: [.command, .shift])
+            newFolder.isEnabled = contextDirectoryURL != nil
+            menu.addItem(newFolder)
 
             let newFileMenu = NSMenuItem(title: "新建文件", action: #selector(contextAction(_:)), keyEquivalent: "n")
             newFileMenu.keyEquivalentModifierMask = [.command, .option]
             newFileMenu.representedObject = "newFile"
             newFileMenu.target = self
             newFileMenu.image = NSImage(systemSymbolName: "doc.badge.plus", accessibilityDescription: nil)
+            newFileMenu.isEnabled = contextDirectoryURL != nil
             newFileMenu.submenu = buildNewFileTemplateSubmenu()
             menu.addItem(newFileMenu)
 
@@ -1102,14 +1328,18 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
             pasteItem.isEnabled = canPaste
             menu.addItem(pasteItem)
 
+            let movePasteItem = makeMenuItem(title: "移动剪贴板文件到此处", action: "movePaste", symbol: "arrow.right.doc.on.clipboard", key: "v", mask: [.command, .option])
+            movePasteItem.isEnabled = canPaste
+            menu.addItem(movePasteItem)
+
             menu.addItem(.separator())
 
             let termItem = makeMenuItem(title: "在当前目录打开终端", action: "terminal", symbol: "terminal")
-            termItem.submenu = buildPaneTerminalSubmenu(targetDirectory: currentURL)
+            termItem.submenu = buildPaneTerminalSubmenu(targetDirectory: targetDirectoryForTerminal)
             menu.addItem(termItem)
 
             let editorItem = makeMenuItem(title: "用编辑器打开当前目录", action: "editor", symbol: "chevron.left.forwardslash.chevron.right")
-            editorItem.submenu = buildPaneEditorSubmenu(targets: [currentURL])
+            editorItem.submenu = buildPaneEditorSubmenu(targets: targetURLsForEditor)
             menu.addItem(editorItem)
 
             menu.addItem(makeMenuItem(title: "在当前栏新建标签页", action: "newBlankTab", symbol: "plus.square.on.square", key: "t", mask: [.command, .option]))
@@ -1120,7 +1350,8 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
             menu.addItem(makeMenuItem(title: "输入路径跳转…", action: "editPath", symbol: "character.cursor.ibeam", key: "g", mask: [.command, .shift]))
 
             let revealCurrentItem = makeMenuItem(title: "在访达中打开当前文件夹", action: "revealCurrent", symbol: "folder")
-            revealCurrentItem.submenu = buildFinderAndDefaultAppSubmenu(targets: [currentURL])
+            revealCurrentItem.isEnabled = contextDirectoryURL != nil
+            revealCurrentItem.submenu = buildFinderAndDefaultAppSubmenu(targets: contextDirectoryURL.map { [$0] } ?? [])
             menu.addItem(revealCurrentItem)
 
             menu.addItem(.separator())
@@ -1189,33 +1420,36 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
     }
 
     @objc private func openDirectlyInFinder(_ sender: NSMenuItem) {
-        let targets = (sender.representedObject as? [URL]) ?? (selectedURLs.isEmpty ? [currentURL] : selectedURLs)
+        let targets = (sender.representedObject as? [URL]) ?? (selectedURLs.isEmpty ? contextDirectoryURL.map { [$0] } ?? [] : selectedURLs)
         NSWorkspace.shared.activateFileViewerSelecting(targets)
     }
 
     @objc private func openTargetsInPaneFlow(_ sender: NSMenuItem) {
-        let targets = (sender.representedObject as? [URL]) ?? (selectedURLs.isEmpty ? [currentURL] : selectedURLs)
-        guard let first = targets.first else { return }
-        let isDir = ((try? first.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])).map { $0.isDirectory == true && $0.isPackage != true }) ?? false
-        if isDir {
-            if first.standardizedFileURL != currentURL.standardizedFileURL {
-                navigate(first)
-            }
-        } else {
-            NSWorkspace.shared.open(first)
-        }
+        let targets = (sender.representedObject as? [URL]) ?? (selectedURLs.isEmpty ? contextDirectoryURL.map { [$0] } ?? [] : selectedURLs)
+        openItems(targets)
     }
 
     @objc private func setPaneFlowAsDefaultOpener(_ sender: Any?) {
-        DefaultFolderAppManager.setPaneFlowAsDefaultForFolders { [weak self] _ in
-            self?.status.stringValue = "✓ 已将 PaneFlow 设为默认文件夹打开应用"
-        }
+        setDefaultFolderApplication(preferPaneFlow: true)
     }
 
     @objc private func setFinderAsDefaultOpener(_ sender: Any?) {
-        DefaultFolderAppManager.restoreFinderAsDefaultForFolders { [weak self] _ in
-            self?.status.stringValue = "✓ 已恢复使用「访达 (Finder)」作为默认文件夹打开应用"
+        setDefaultFolderApplication(preferPaneFlow: false)
+    }
+
+    func setDefaultFolderApplication(preferPaneFlow: Bool) {
+        let complete: (Bool) -> Void = { [weak self] succeeded in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.reportContextNotice(succeeded
+                    ? (preferPaneFlow ? "✓ 已将 PaneFlow 设为默认文件夹打开应用" : "✓ 已恢复使用「访达 (Finder)」作为默认文件夹打开应用")
+                    : "未能更改默认文件夹打开应用，请检查系统设置后重试。")
+                self.onDirectoryChange?(self.displayedAddressURL)
+            }
         }
+        if let defaultFolderAppSetter { defaultFolderAppSetter(preferPaneFlow, complete) }
+        else if preferPaneFlow { DefaultFolderAppManager.setPaneFlowAsDefaultForFolders(completion: complete) }
+        else { DefaultFolderAppManager.restoreFinderAsDefaultForFolders(completion: complete) }
     }
 
     func handleRevealOrOpenInFinder(targets: [URL]) {
@@ -1239,9 +1473,7 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
             if response == .alertFirstButtonReturn {
                 NSWorkspace.shared.activateFileViewerSelecting(targets)
             } else if response == .alertSecondButtonReturn {
-                DefaultFolderAppManager.setPaneFlowAsDefaultForFolders { [weak self] _ in
-                    self?.status.stringValue = "✓ 已设置默认用 PaneFlow 打开文件夹"
-                }
+                setDefaultFolderApplication(preferPaneFlow: true)
                 if let first = targets.first {
                     let isDir = ((try? first.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])).map { $0.isDirectory == true && $0.isPackage != true }) ?? false
                     if isDir && first.standardizedFileURL != currentURL.standardizedFileURL {
@@ -1380,20 +1612,21 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
 
     @objc private func createTemplateFile(_ sender: NSMenuItem) {
         guard let (defaultName, content) = sender.representedObject as? (String, String) else { return }
+        guard let directory = requireContextDirectory() else { return }
         let ext = (defaultName as NSString).pathExtension
         let base = (defaultName as NSString).deletingPathExtension
-        var candidate = currentURL.appendingPathComponent(defaultName)
+        var candidate = directory.appendingPathComponent(defaultName)
         var index = 2
         while FileManager.default.fileExists(atPath: candidate.path) && index < 1000 {
             let nextName = ext.isEmpty ? "\(base) \(index)" : "\(base) \(index).\(ext)"
-            candidate = currentURL.appendingPathComponent(nextName)
+            candidate = directory.appendingPathComponent(nextName)
             index += 1
         }
         do {
             try Data(content.utf8).write(to: candidate, options: .withoutOverwriting)
-            pendingSelectURL = candidate.standardizedFileURL
+            if selectedTag == nil { pendingSelectURL = candidate.standardizedFileURL }
             refresh()
-            status.stringValue = "✓ 已创建 \(candidate.lastPathComponent)"
+            reportContextNotice("✓ 已创建：\(candidate.path)" + (selectedTag != nil ? "（当前标签列表仅显示已标记项目）" : ""))
         } catch {
             let a = NSAlert(); a.messageText = "无法创建文件"; a.informativeText = error.localizedDescription; a.runModal()
         }
@@ -1473,10 +1706,10 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
 
     @objc private func sortByMenu(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let newSort = FileSort(rawValue: raw) else { return }
-        sort = newSort; refresh()
+        sort = newSort; saveCurrentTab(); onTabsChanged?(); refresh()
     }
-    @objc private func setSortAscending() { ascending = true; refresh() }
-    @objc private func setSortDescending() { ascending = false; refresh() }
+    @objc private func setSortAscending() { ascending = true; saveCurrentTab(); onTabsChanged?(); refresh() }
+    @objc private func setSortDescending() { ascending = false; saveCurrentTab(); onTabsChanged?(); refresh() }
 
     private func buildViewModeSubmenu() -> NSMenu {
         let sub = NSMenu()
@@ -1497,25 +1730,34 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
 
     private func toggleQuickTag(_ tagName: String, for urls: [URL]) {
         guard !urls.isEmpty else { return }
-        let allHaveTag = urls.allSatisfy { ((try? $0.resourceValues(forKeys: [.tagNamesKey]).tagNames) ?? []).contains(tagName) }
-        for url in urls {
-            var current = (try? url.resourceValues(forKeys: [.tagNamesKey]).tagNames) ?? []
-            if allHaveTag {
-                current.removeAll { $0 == tagName }
-            } else if !current.contains(tagName) {
-                current.append(tagName)
-            }
-            try? TagColorHelper.applyTagsWithFinderColors(current, to: url)
+        let reads = urls.map { url in Result { try URL(fileURLWithPath: url.path).resourceValues(forKeys: [.tagNamesKey]).tagNames ?? [] } }
+        let remove = reads.allSatisfy { (try? $0.get().contains(tagName)) == true }
+        performTagMutation(urls) { index in
+            var current = try reads[index].get()
+            if remove { current.removeAll { $0 == tagName } }
+            else if !current.contains(tagName) { current.append(tagName) }
+            return current
         }
-        onTagsDiscovered?([tagName])
-        refresh()
-        status.stringValue = allHaveTag ? "已移除「\(tagName)」标签" : "已添加「\(tagName)」标签"
+        if (lastTagMutationReport?.succeeded ?? 0) > 0 { onTagsDiscovered?([tagName]) }
     }
 
     private func clearQuickTags(for urls: [URL]) {
-        for url in urls { try? FileOperations.setTags([], for: url) }
+        performTagMutation(urls) { _ in [] }
+    }
+
+    private func performTagMutation(_ urls: [URL], values: (Int) throws -> [String]) {
+        guard !urls.isEmpty else { return }
+        var report = TagMutationReport(attempted: urls.count)
+        for (index, url) in urls.enumerated() {
+            do { try TagColorHelper.applyTagsWithFinderColors(try values(index), to: url); report.succeeded += 1 }
+            catch { report.failures.append(url.lastPathComponent + "：" + error.localizedDescription) }
+        }
+        lastTagMutationReport = report
         refresh()
-        status.stringValue = "已清除标签"
+        let summary = report.failures.isEmpty
+            ? "✓ 标签已更新：\(report.succeeded)/\(report.attempted) 项"
+            : "标签更新未全部完成：\(report.succeeded)/\(report.attempted) 项成功，\(report.failures.count) 项失败。\(report.failures.joined(separator: "；"))"
+        reportContextNotice(summary)
     }
 
     @objc private func contextAction(_ sender: NSMenuItem) {
@@ -1529,8 +1771,11 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
             picker.show(relativeTo: view.bounds, of: view, preferredEdge: .maxY)
         case "newBlankTab": newTab()
         case "editPath": focusPath()
-        case "reveal": handleRevealOrOpenInFinder(targets: selectedURLs.isEmpty ? [currentURL] : selectedURLs)
-        case "revealCurrent": handleRevealOrOpenInFinder(targets: [currentURL])
+        case "reveal":
+            if !selectedURLs.isEmpty { handleRevealOrOpenInFinder(targets: selectedURLs) }
+            else if let directory = requireContextDirectory() { handleRevealOrOpenInFinder(targets: [directory]) }
+        case "revealCurrent":
+            if let directory = requireContextDirectory() { handleRevealOrOpenInFinder(targets: [directory]) }
         case "toggleHidden": toggleHidden()
         case "refresh": refresh()
         default: onAction?(action, self)
@@ -1619,23 +1864,37 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
     }
 
     func tableView(_ tableView: NSTableView, sortDescriptorsDidChange oldDescriptors: [NSSortDescriptor]) {
+        guard !updatingSortIndicator else { return }
         guard let descriptor = tableView.sortDescriptors.first, let key = descriptor.key, let sort = FileSort(rawValue: key) else { return }
-        self.sort = sort; ascending = descriptor.ascending; refresh()
+        self.sort = sort; ascending = descriptor.ascending; saveCurrentTab(); onTabsChanged?(); refresh()
     }
     func tableViewSelectionDidChange(_ notification: Notification) {
+        guard !restoringSelection else { return }
+        selectionRevision += 1
+        pendingRestoredSelection = nil
+        pendingSelectURL = nil
+        updateAddressFieldForCurrentContext()
         updateGallery()
         if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible { previewURLs = selectedURLs; QLPreviewPanel.shared().reloadData() }
     }
     func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? { visible.indices.contains(row) ? visible[row].url as NSURL : nil }
+    private func dropFolder(row: Int, operation op: NSTableView.DropOperation) -> URL? {
+        // Tag results mix folders, so dropping on blank space only targets a real directory listing.
+        if op == .on, visible.indices.contains(row), visible[row].isDirectory, !visible[row].isPackage { return visible[row].url }
+        return selectedTag == nil ? currentURL : nil
+    }
     func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int, proposedDropOperation op: NSTableView.DropOperation) -> NSDragOperation {
-        guard info.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) else { return [] }
-        if op == .on && visible.indices.contains(row) && visible[row].isDirectory && !visible[row].isPackage { } else { tableView.setDropRow(-1, dropOperation: .on) }
-        return NSApp.currentEvent?.modifierFlags.contains(.command) == true ? .move : .copy
+        guard let target = dropFolder(row: row, operation: op) else { return [] }
+        if target == currentURL { tableView.setDropRow(-1, dropOperation: .on) }
+        return DropPolicy.operation(info, destination: target)
     }
     func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int, dropOperation op: NSTableView.DropOperation) -> Bool {
-        guard let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty else { return false }
-        let target = op == .on && visible.indices.contains(row) && visible[row].isDirectory && !visible[row].isPackage ? visible[row].url : currentURL
-        onDropURLs?(urls, target, NSApp.currentEvent?.modifierFlags.contains(.command) == true); return onDropURLs != nil
+        let urls = DropPolicy.fileURLs(info)
+        guard !urls.isEmpty, let target = dropFolder(row: row, operation: op), let onDropURLs else { return false }
+        let operation = DropPolicy.operation(info, destination: target)
+        guard !operation.isEmpty else { return false }
+        onActivate?(self)
+        onDropURLs(urls, target, operation == .move); return true
     }
     func quickLook() {
         previewURLs = selectedURLs; guard !previewURLs.isEmpty else { return }
@@ -1654,14 +1913,34 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
         NSLayoutConstraint.activate([child.leadingAnchor.constraint(equalTo: displayHost.leadingAnchor), child.trailingAnchor.constraint(equalTo: displayHost.trailingAnchor), child.topAnchor.constraint(equalTo: displayHost.topAnchor), child.bottomAnchor.constraint(equalTo: displayHost.bottomAnchor)])
     }
     @objc private func modeChanged() {
+        let selection = pendingRestoredSelection ?? Set(selectedURLs.map(FileSelection.key))
         let old = mode; mode = modePicker.indexOfSelectedItem; saveCurrentTab(); onTabsChanged?(); onActivate?(self)
+        pendingRestoredSelection = selection
         if old == 2 && mode != 2 { columns.close() }
         previewHost.isHidden = mode != 3; if mode != 3 { discardGalleryPreview() }
         display(mode == 1 ? iconScroll : mode == 2 ? columns : tableScroll)
-        if old == 2 || mode == 2 { refresh() } else { reloadViews(); updateGallery() }
+        if old == 2 || mode == 2 { refresh() }
+        else {
+            reloadViews(preserving: selection)
+            pendingRestoredSelection = nil
+            updateAddressFieldForCurrentContext()
+        }
     }
     var diagnosticEntryCount: Int { mode == 2 ? columns.diagnosticEntryCount : visible.count }
     var diagnosticURLs: [URL] { mode == 2 ? columns.diagnosticURLs : visible.map(\.url) }
+    /// Drop targets for the smoke test, which feeds them synthetic NSDraggingInfo objects.
+    var diagnosticTable: NSTableView { table }
+    var diagnosticIcons: NSCollectionView { icons }
+    var diagnosticColumnTable: NSTableView? { columns.diagnosticLastTable }
+    var diagnosticTabButtons: [PaneTabButton] { tabBar.arrangedSubviews.compactMap { $0 as? PaneTabButton } }
+    func diagnosticSelect(_ urls: [URL]) {
+        let wanted = Set(urls.map(DropPolicy.canonical))
+        let rows = IndexSet(visible.indices.filter { wanted.contains(DropPolicy.canonical(visible[$0].url)) })
+        table.selectRowIndexes(rows, byExtendingSelection: false)
+        icons.selectionIndexPaths = Set(rows.map { IndexPath(item: $0, section: 0) })
+        updateAddressFieldForCurrentContext()
+    }
+    func diagnosticRow(of url: URL) -> Int? { visible.firstIndex { DropPolicy.canonical($0.url) == DropPolicy.canonical(url) } }
     func diagnosticImage(for url: URL) -> NSImage? {
         let target = url.resolvingSymlinksInPath().standardizedFileURL.path
         guard let row = visible.firstIndex(where: { $0.url.resolvingSymlinksInPath().standardizedFileURL.path == target }) else { return nil }
@@ -1670,7 +1949,27 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
         return cell.imageView?.image
     }
     func setDiagnosticView(_ value: Int) { modePicker.selectItem(at: value); modeChanged() }
-    private func reloadViews() { table.reloadData(); icons.reloadData(); updateGallery() }
+    private func restoreVisibleSelection(_ selection: Set<URL>) {
+        let wasRestoring = restoringSelection
+        restoringSelection = true
+        defer { restoringSelection = wasRestoring }
+        let rows = IndexSet(visible.indices.filter { selection.contains(FileSelection.key(visible[$0].url)) })
+        table.selectRowIndexes(rows, byExtendingSelection: false)
+        icons.selectionIndexPaths = Set(rows.map { IndexPath(item: $0, section: 0) })
+    }
+    private func updateSortIndicator() {
+        updatingSortIndicator = true
+        table.sortDescriptors = [NSSortDescriptor(key: sort.rawValue, ascending: ascending)]
+        updatingSortIndicator = false
+    }
+    private func reloadViews(preserving selection: Set<URL>? = nil) {
+        let wanted = selection ?? Set(selectedURLs.map(FileSelection.key))
+        restoringSelection = true
+        table.reloadData(); icons.reloadData()
+        restoreVisibleSelection(wanted)
+        restoringSelection = false
+        updateGallery()
+    }
     private func discardGalleryPreview() {
         guard let oldPreview = preview else { return }
         preview = nil
@@ -1694,8 +1993,23 @@ final class BrowserPane: NSViewController, NSTableViewDataSource, NSTableViewDel
         let item = collectionView.makeItem(withIdentifier: NSUserInterfaceItemIdentifier("file"), for: indexPath) as! FileIconItem
         item.configure(visible[indexPath.item]); return item
     }
-    func collectionView(_ collectionView: NSCollectionView, didSelectItemsAt indexPaths: Set<IndexPath>) { onActivate?(self) }
-    func collectionView(_ collectionView: NSCollectionView, pasteboardWriterForItemAt indexPath: IndexPath) -> NSPasteboardWriting? { visible[indexPath.item].url as NSURL }
+    func collectionView(_ collectionView: NSCollectionView, didSelectItemsAt indexPaths: Set<IndexPath>) {
+        guard !restoringSelection else { return }
+        selectionRevision += 1
+        pendingRestoredSelection = nil
+        pendingSelectURL = nil
+        onActivate?(self)
+        updateAddressFieldForCurrentContext()
+    }
+    func collectionView(_ collectionView: NSCollectionView, didDeselectItemsAt indexPaths: Set<IndexPath>) {
+        guard !restoringSelection else { return }
+        selectionRevision += 1
+        pendingRestoredSelection = nil
+        pendingSelectURL = nil
+        updateAddressFieldForCurrentContext()
+    }
+    func collectionView(_ collectionView: NSCollectionView, pasteboardWriterForItemAt indexPath: IndexPath) -> NSPasteboardWriting? { visible.indices.contains(indexPath.item) ? visible[indexPath.item].url as NSURL : nil }
+    func collectionView(_ collectionView: NSCollectionView, canDragItemsAt indexPaths: Set<IndexPath>, with event: NSEvent) -> Bool { true }
 }
 
 final class FileTable: NSTableView {
@@ -1721,15 +2035,43 @@ extension BrowserPane {
     }
     func showTag(_ tag: String) {
         guard !tag.isEmpty else { return }
+        let changingTag = selectedTag != tag
         stopTagSearch()
+        if changingTag {
+            pendingRestoredSelection = []
+            // A row selected in the previous directory must not select an unrelated tag result.
+            table.deselectAll(nil)
+            icons.selectionIndexPaths = []
+        }
         var map: [String: FileEntry] = [:]
-        if let dirURLs = try? FileManager.default.contentsOfDirectory(at: currentURL, includingPropertiesForKeys: Array(FileEntry.resourceKeys), options: hidden ? [] : [.skipsHiddenFiles]) {
+        var subdirsToScan: [URL] = []
+        let enumOptions: FileManager.DirectoryEnumerationOptions = hidden ? [] : [.skipsHiddenFiles]
+        if let dirURLs = try? FileManager.default.contentsOfDirectory(at: currentURL, includingPropertiesForKeys: Array(FileEntry.resourceKeys), options: enumOptions) {
             for u in dirURLs {
                 let candidateURL = currentURL.appendingPathComponent(u.lastPathComponent)
                 let key = candidateURL.resolvingSymlinksInPath().standardizedFileURL.path
-                if let e = try? FileEntry.read(candidateURL), e.tags.contains(tag) {
+                if let e = try? FileEntry.read(candidateURL) {
+                    TagColorHelper.recordTaggedURL(candidateURL, tags: e.tags)
+                    if e.tags.contains(tag), TagResultVisibility.includes(candidateURL, showHidden: hidden, relativeTo: currentURL) {
+                        TagColorHelper.harvestFinderTags(from: candidateURL)
+                        map[key] = e
+                    }
+                    if e.isDirectory && !e.isPackage && !e.isSymbolicLink {
+                        subdirsToScan.append(candidateURL)
+                    }
+                }
+            }
+        }
+        for knownURL in TagColorHelper.knownURLs(for: tag) {
+            let key = knownURL.resolvingSymlinksInPath().standardizedFileURL.path
+            guard map[key] == nil else { continue }
+            if let e = try? FileEntry.read(knownURL) {
+                TagColorHelper.recordTaggedURL(knownURL, tags: e.tags)
+                if e.tags.contains(tag), TagResultVisibility.includes(knownURL, showHidden: hidden, relativeTo: currentURL) {
                     map[key] = e
                 }
+            } else {
+                TagColorHelper.recordTaggedURL(knownURL, tags: [])
             }
         }
         let localEntries = DirectoryScanner.sorted(Array(map.values), by: sort, ascending: ascending)
@@ -1738,18 +2080,74 @@ extension BrowserPane {
         selectedTag = tag; tagResultsReceived = false
         let token = UUID(); generation = token
         let baseURL = currentURL
+        let showHiddenFiles = hidden
         entries = localEntries; applyFilter(); spinner.startAnimation(nil)
         heading.stringValue = "标签：\(tag)"
-        pathField.stringValue = "标签：\(tag) · \(currentURL.path)"
-        status.stringValue = "当前文件夹 \(localEntries.count) 项 · 正在搜索 Spotlight 索引…"
+        updateAddressFieldForCurrentContext()
+        status.stringValue = localEntries.isEmpty
+            ? "正在搜索「\(tag)」标签文件与文件夹…"
+            : "已找到 \(localEntries.count) 项 · 正在同步 Spotlight 索引…"
         folderImage.contentTintColor = nil
         folderImage.image = TagColorHelper.dotImage(for: tag, diameter: 14)
         saveCurrentTab(); rebuildTabs(); onTabsChanged?()
         let tagSort = sort, tagAscending = ascending
         let query = NSMetadataQuery()
         query.searchScopes = [NSMetadataQueryLocalComputerScope]
-        query.predicate = NSPredicate(format: "%K == %@", "kMDItemUserTags", tag)
+        let escapedTag = tag.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        query.predicate = NSPredicate(fromMetadataQueryString: "kMDItemUserTags == \"\(escapedTag)\"cdw || kMDItemUserTags == '*'")
+            ?? NSPredicate(format: "ANY %K == %@", "kMDItemUserTags", tag)
         tagQuery = query
+        let runCandidateMerge: ([URL]) -> Void = { [weak self] spotlightURLs in
+            guard let self, self.generation == token, self.selectedTag == tag else { return }
+            self.tagResultTask?.cancel()
+            self.tagResultTask = Task { [weak self] in
+                let worker = Task.detached(priority: .utility) { () -> [FileEntry] in
+                    let baseResolved = baseURL.resolvingSymlinksInPath().standardizedFileURL.path
+                    let baseOriginal = baseURL.standardizedFileURL.path
+                    var subdirCandidates: [URL] = []
+                    let opts: FileManager.DirectoryEnumerationOptions = showHiddenFiles ? [] : [.skipsHiddenFiles]
+                    for sub in subdirsToScan.prefix(60) {
+                        if Task.isCancelled { break }
+                        if let children = try? FileManager.default.contentsOfDirectory(at: sub, includingPropertiesForKeys: Array(FileEntry.resourceKeys), options: opts) {
+                            for child in children {
+                                subdirCandidates.append(sub.appendingPathComponent(child.lastPathComponent))
+                            }
+                        }
+                    }
+                    var found: [String: FileEntry] = [:]
+                    var seen = Set<String>()
+                    let candidates = localEntries.map(\.url) + TagColorHelper.knownURLs(for: tag) + subdirCandidates + spotlightURLs
+                    // Spotlight can lag behind tag edits. Validate every candidate against the current file metadata.
+                    for url in candidates {
+                        if Task.isCancelled { break }
+                        let resolvedPath = url.resolvingSymlinksInPath().standardizedFileURL.path
+                        if seen.insert(resolvedPath).inserted {
+                            var targetURL = url
+                            if resolvedPath.hasPrefix(baseResolved + "/"), baseResolved != baseOriginal {
+                                let suffix = String(resolvedPath.dropFirst(baseResolved.count + 1))
+                                targetURL = baseURL.appendingPathComponent(suffix)
+                            }
+                            let freshURL = URL(fileURLWithPath: targetURL.path)
+                            if let entry = try? FileEntry.read(freshURL) {
+                                TagColorHelper.recordTaggedURL(freshURL, tags: entry.tags)
+                                if entry.tags.contains(tag), TagResultVisibility.includes(freshURL, showHidden: showHiddenFiles, relativeTo: baseURL) {
+                                    TagColorHelper.harvestFinderTags(from: targetURL)
+                                    found[resolvedPath] = entry
+                                }
+                            } else {
+                                TagColorHelper.recordTaggedURL(freshURL, tags: [])
+                            }
+                        }
+                    }
+                    return DirectoryScanner.sorted(Array(found.values), by: tagSort, ascending: tagAscending)
+                }
+                let result = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
+                guard let self, !Task.isCancelled, self.generation == token, self.selectedTag == tag else { return }
+                self.tagResultsReceived = true; self.entries = result; self.applyFilter(); self.heading.stringValue = "标签：\(tag)"
+                self.status.stringValue = "标签「\(tag)」共 \(result.count) 项"; self.spinner.stopAnimation(nil)
+            }
+        }
+        runCandidateMerge([])
         let update: (Notification) -> Void = { [weak self, weak query] _ in
             guard let self, let query, self.tagQuery === query, self.generation == token else { return }
             query.disableUpdates()
@@ -1761,45 +2159,16 @@ extension BrowserPane {
                 return md.value(forAttribute: NSMetadataItemURLKey) as? URL
             }
             query.enableUpdates()
-            self.tagResultTask?.cancel()
-            self.tagResultTask = Task { [weak self] in
-                let worker = Task.detached(priority: .utility) { () -> [FileEntry] in
-                    let baseResolved = baseURL.resolvingSymlinksInPath().standardizedFileURL.path
-                    let baseOriginal = baseURL.standardizedFileURL.path
-                    var found: [String: FileEntry] = [:]
-                    var seen = Set<String>()
-                    // Spotlight can lag behind tag edits. Validate every candidate against the current file metadata.
-                    for url in localEntries.map(\.url) + urls {
-                        if Task.isCancelled { break }
-                        let resolvedPath = url.resolvingSymlinksInPath().standardizedFileURL.path
-                        if seen.insert(resolvedPath).inserted {
-                            var targetURL = url
-                            if resolvedPath.hasPrefix(baseResolved + "/"), baseResolved != baseOriginal {
-                                let suffix = String(resolvedPath.dropFirst(baseResolved.count + 1))
-                                targetURL = baseURL.appendingPathComponent(suffix)
-                            }
-                            let freshURL = URL(fileURLWithPath: targetURL.path)
-                            if let entry = try? FileEntry.read(freshURL), entry.tags.contains(tag) {
-                                TagColorHelper.harvestFinderTags(from: targetURL)
-                                found[resolvedPath] = entry
-                            }
-                        }
-                    }
-                    return DirectoryScanner.sorted(Array(found.values), by: tagSort, ascending: tagAscending)
-                }
-                let result = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
-                guard let self, !Task.isCancelled, self.generation == token, self.selectedTag == tag else { return }
-                self.tagResultsReceived = true; self.entries = result; self.applyFilter(); self.heading.stringValue = "标签：\(tag)"
-                self.status.stringValue = "标签「\(tag)」共 \(result.count) 项 · Spotlight 索引"; self.spinner.stopAnimation(nil)
-            }
+            runCandidateMerge(urls)
         }
         tagObservers = [.NSMetadataQueryDidFinishGathering, .NSMetadataQueryDidUpdate].map {
             NotificationCenter.default.addObserver(forName: $0, object: query, queue: .main, using: update)
         }
-        if !query.start() { tagQuery = nil; spinner.stopAnimation(nil); status.stringValue = "仅显示当前文件夹：无法启动 Spotlight 标签搜索。" }
+        if !query.start() { tagQuery = nil; spinner.stopAnimation(nil); status.stringValue = "标签「\(tag)」共 \(localEntries.count) 项" }
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
             guard let self, self.generation == token, self.selectedTag == tag, !self.tagResultsReceived else { return }
-            self.status.stringValue = "当前文件夹 \(localEntries.count) 项 · Spotlight 尚未返回结果，请检查索引。"
+            self.spinner.stopAnimation(nil)
+            self.status.stringValue = "标签「\(tag)」共 \(self.entries.count) 项"
         }
     }
 }

@@ -24,6 +24,9 @@ final class SourceSidebar: NSVisualEffectView, NSTableViewDataSource, NSTableVie
     private let table = SidebarTableView()
     private var items: [SidebarItem] = []
     private var updating = false
+    private var selectionHandledInClick = false
+    var diagnosticTable: NSTableView { table }
+    func diagnosticRow(path: String) -> Int? { items.firstIndex { $0.path == path && !$0.isGroup } }
     var diagnosticSelectedTag: String? {
         guard items.indices.contains(table.selectedRow) else { return nil }
         return items[table.selectedRow].tagName
@@ -48,6 +51,7 @@ final class SourceSidebar: NSVisualEffectView, NSTableViewDataSource, NSTableVie
         table.focusRingType = .none; table.allowsEmptySelection = true
         table.intercellSpacing = NSSize(width: 0, height: 2)
         table.delegate = self; table.dataSource = self
+        table.target = self; table.action = #selector(handleRowClick(_:))
         table.registerForDraggedTypes([.fileURL])
         table.onContextMenu = { [weak self] row in self?.buildContextMenu(for: row) }
         let column = NSTableColumn(identifier: .init("location")); table.addTableColumn(column)
@@ -126,7 +130,20 @@ final class SourceSidebar: NSVisualEffectView, NSTableViewDataSource, NSTableVie
     }
     func tableViewSelectionDidChange(_ notification: Notification) {
         guard !updating, items.indices.contains(table.selectedRow), !items[table.selectedRow].isGroup else { return }
+        selectionHandledInClick = true
         onSelect?(items[table.selectedRow])
+        DispatchQueue.main.async { [weak self] in self?.selectionHandledInClick = false }
+    }
+
+    @objc private func handleRowClick(_ sender: NSTableView) {
+        let row = table.clickedRow
+        guard !updating, !selectionHandledInClick,
+              items.indices.contains(row), !items[row].isGroup else { return }
+        if table.selectedRow != row {
+            table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        } else {
+            onSelect?(items[row])
+        }
     }
 
     func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int, proposedDropOperation dropOperation: NSTableView.DropOperation) -> NSDragOperation {
@@ -134,21 +151,24 @@ final class SourceSidebar: NSVisualEffectView, NSTableViewDataSource, NSTableVie
               info.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) else { return [] }
         let item = items[row]
         if item.tagName != nil { return .copy }
-        if item.path != nil { return NSApp.currentEvent?.modifierFlags.contains(.command) == true ? .move : .copy }
+        if let path = item.path { return DropPolicy.operation(info, destination: URL(fileURLWithPath: path)) }
         return []
     }
 
     func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int, dropOperation: NSTableView.DropOperation) -> Bool {
-        guard items.indices.contains(row),
-              let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-              !urls.isEmpty else { return false }
+        guard items.indices.contains(row) else { return false }
+        let urls = DropPolicy.fileURLs(info)
+        guard !urls.isEmpty else { return false }
         let item = items[row]
         if let tag = item.tagName {
             onDropToTag?(urls, tag)
             return true
         }
         if let path = item.path {
-            onDropToFolder?(urls, URL(fileURLWithPath: path), NSApp.currentEvent?.modifierFlags.contains(.command) == true)
+            let folder = URL(fileURLWithPath: path)
+            let operation = DropPolicy.operation(info, destination: folder)
+            guard !operation.isEmpty else { return false }
+            onDropToFolder?(urls, folder, operation == .move)
             return true
         }
         return false
@@ -444,7 +464,47 @@ extension FileWindow: NSToolbarDelegate {
             row.state = currentLayout == index ? .on : .off
             menu.addItem(row)
         }
+        menu.addItem(.separator())
+        let defaultIdx = defaultWorkspaceLayout
+        let defaultSubItem = NSMenuItem(title: "新建工作区默认布局（当前：\(Self.layoutNames[defaultIdx])）", action: nil, keyEquivalent: "")
+        defaultSubItem.image = NSImage(systemSymbolName: Self.layoutSymbols[defaultIdx], accessibilityDescription: nil)
+        defaultSubItem.submenu = buildDefaultWorkspaceLayoutMenu()
+        menu.addItem(defaultSubItem)
+
+        let saveCurrentAsDefault = NSMenuItem(title: "将当前布局（\(Self.layoutNames[currentLayout])）设为新建默认", action: #selector(setCurrentLayoutAsDefaultForNewWorkspace(_:)), keyEquivalent: "")
+        saveCurrentAsDefault.target = self
+        saveCurrentAsDefault.image = NSImage(systemSymbolName: "checkmark.seal", accessibilityDescription: nil)
+        saveCurrentAsDefault.state = (currentLayout == defaultIdx) ? .on : .off
+        menu.addItem(saveCurrentAsDefault)
         return menu
+    }
+
+    func buildDefaultWorkspaceLayoutMenu() -> NSMenu {
+        let sub = NSMenu(title: "新建工作区默认布局")
+        let defaultIdx = defaultWorkspaceLayout
+        let header = NSMenuItem(title: "选择点击「+ 新建」或按 ⌘T 时默认使用的分栏布局：", action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        sub.addItem(header)
+        for (index, title) in Self.layoutNames.enumerated() {
+            let item = NSMenuItem(title: index == 5 ? "\(title)（2×2 宫格）" : title, action: #selector(selectDefaultWorkspaceLayoutFromMenu(_:)), keyEquivalent: "")
+            item.tag = index
+            item.target = self
+            item.image = NSImage(systemSymbolName: Self.layoutSymbols[index], accessibilityDescription: title)
+            item.state = (defaultIdx == index) ? .on : .off
+            sub.addItem(item)
+        }
+        return sub
+    }
+
+    @objc func selectDefaultWorkspaceLayoutFromMenu(_ sender: NSMenuItem) {
+        defaultWorkspaceLayout = sender.tag
+        footer.stringValue = "✓ 已设置新建工作区默认布局为「\(Self.layoutNames[defaultWorkspaceLayout])」"
+    }
+
+    @objc func setCurrentLayoutAsDefaultForNewWorkspace(_ sender: Any?) {
+        let currentLayout = state.workspaces.indices.contains(state.selected) ? min(max(state.workspaces[state.selected].layout, 0), Self.layoutNames.count - 1) : 5
+        defaultWorkspaceLayout = currentLayout
+        footer.stringValue = "✓ 已将「\(Self.layoutNames[currentLayout])」设为新建工作区默认布局"
     }
 
     @objc func focusPaneFromMenu(_ sender: NSMenuItem) {

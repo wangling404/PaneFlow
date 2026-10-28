@@ -38,6 +38,9 @@ import PaneFlowCore
         check(NSPasteboard.general.changeCount == clipboardChange, "regression: focusing address field leaves system clipboard unchanged")
         _ = kept.enterDirectoryPath(directories[1].path)
         check(NSPasteboard.general.changeCount == clipboardChange, "regression: entering destination path leaves system clipboard unchanged")
+        check(kept.enterDirectoryPath("标签：笔记 · " + directories[2].path) && DropPolicy.canonical(kept.currentURL) == DropPolicy.canonical(directories[2]), "regression: enterDirectoryPath extracts path from legacy tag-prefixed string")
+        check(kept.enterDirectoryPath("file://" + directories[1].path) && DropPolicy.canonical(kept.currentURL) == DropPolicy.canonical(directories[1]), "regression: enterDirectoryPath opens raw file:// URL with Chinese characters")
+        check(kept.enterDirectoryPath("\"" + directories[0].path + "\"\n") && DropPolicy.canonical(kept.currentURL) == DropPolicy.canonical(directories[0]), "regression: enterDirectoryPath handles quoted and newline-terminated path")
 
         let taggedURL = directories[0].appendingPathComponent("tagged.txt")
         try Data("tagged regression fixture".utf8).write(to: taggedURL)
@@ -171,7 +174,9 @@ import PaneFlowCore
         }
         let original = try file(root, "undo.txt")
         let moved = try FileOperations.rename(original, to: "undo-moved.txt")
-        controller.undoStack = [[(moved, original)], [(moved, moved)]]
+        controller.undoStack = []
+        controller.recordUndo([(moved, original)])
+        controller.undoStack.append([FileUndoItem(current: moved, original: moved)])
         controller.undoFile(nil)
         check(await waitUntil { !controller.isWorking }, "regression: undo completes after skipping legacy no-op record")
         check(fm.fileExists(atPath: original.path) && !fm.fileExists(atPath: moved.path) && controller.undoStack.isEmpty, "regression: no-op record cannot block preceding valid undo")
@@ -259,6 +264,121 @@ import PaneFlowCore
         let newCopy = clipboard.snapshot(forceMove: false)
         check(!fm.fileExists(atPath: racing.path) && locations(newCopy.urls) == locations([replacement]) && !newCopy.move, "regression: finishing move preserves a newer clipboard selection")
 
+        // Copy & Paste, Same-Folder Copy Paste, Move-Paste (⌥⌘V) + Undo, and Drag & Drop across all views
+        let copySrcDir = try directory("拷贝粘贴来源"), copyDstDir = try directory("拷贝粘贴目标")
+        let copyItem = try file(copySrcDir, "copy-item.txt")
+        sourceWindow.active?.navigate(copySrcDir)
+        _ = await waitUntil { containsLocation(sourceWindow.active?.diagnosticURLs ?? [], copyItem) }
+        sourceWindow.active?.selectAllFiles(); sourceWindow.copy(nil)
+        await paste(to: copyDstDir)
+        check(fm.fileExists(atPath: copyItem.path) && fm.fileExists(atPath: copyDstDir.appendingPathComponent("copy-item.txt").path), "regression: copy and paste keeps source and creates destination copy")
+
+        // Copy & Paste in the same directory creates "副本" like Finder
+        sourceWindow.copy(nil)
+        sourceWindow.paste(nil)
+        _ = await waitUntil { !sourceWindow.isWorking }
+        check(fm.fileExists(atPath: copySrcDir.appendingPathComponent("copy-item 副本.txt").path), "regression: copy and paste in same folder creates duplicate copy")
+
+        // Copy & Move-Paste (⌥⌘V / movePaste) moves the copied file and supports Undo
+        let movePasteTargetDir = try directory("移动粘贴目标")
+        let movePasteItem = try file(copySrcDir, "move-paste.txt")
+        _ = clipboard.write([movePasteItem], cut: false)
+        destinationWindow.active?.navigate(movePasteTargetDir)
+        destinationWindow.movePaste(nil)
+        _ = await waitUntil { !destinationWindow.isWorking }
+        let movedByMovePaste = movePasteTargetDir.appendingPathComponent("move-paste.txt")
+        check(!fm.fileExists(atPath: movePasteItem.path) && fm.fileExists(atPath: movedByMovePaste.path), "regression: movePaste (⌥⌘V) moves copied file to destination")
+        destinationWindow.undoFile(nil)
+        _ = await waitUntil { !destinationWindow.isWorking }
+        check(fm.fileExists(atPath: movePasteItem.path) && !fm.fileExists(atPath: movedByMovePaste.path), "regression: undo after movePaste restores file to original location")
+
+        // Cut & Paste into the same folder is a safe no-op and clears pending cut
+        _ = clipboard.write([movePasteItem], cut: true)
+        destinationWindow.active?.navigate(copySrcDir)
+        destinationWindow.paste(nil)
+        _ = await waitUntil { !destinationWindow.isWorking }
+        check(fm.fileExists(atPath: movePasteItem.path) && clipboard.snapshot(forceMove: false).urls.isEmpty, "regression: cut and paste into same folder leaves file intact and clears pending cut")
+
+        // DropPolicy verification
+        let dndRoot = try directory("拖拽测试")
+        let dndSubA = try directory("拖拽测试/子目录A")
+        let dndSubB = try directory("拖拽测试/子目录B")
+        let dndChildInA = dndSubA.appendingPathComponent("嵌套子目录", isDirectory: true)
+        try fm.createDirectory(at: dndChildInA, withIntermediateDirectories: true)
+        let dndFile1 = try file(dndSubA, "drag1.txt")
+        check(DropPolicy.operation(urls: [dndFile1], destination: dndSubB, allowed: [.copy, .move], flags: []) == .move, "regression: DropPolicy defaults to move on same volume")
+        check(DropPolicy.operation(urls: [dndFile1], destination: dndSubB, allowed: [.copy, .move], flags: [.option]) == .copy, "regression: DropPolicy with Option key forces copy")
+        check(DropPolicy.operation(urls: [dndFile1], destination: dndSubA, allowed: [.copy, .move], flags: []) == [], "regression: DropPolicy rejects moving file into its own folder")
+        check(DropPolicy.operation(urls: [dndFile1], destination: dndSubA, allowed: [.copy, .move], flags: [.option]) == .copy, "regression: DropPolicy allows Option-copying file within its own folder")
+        check(DropPolicy.operation(urls: [dndSubA], destination: dndChildInA, allowed: [.copy, .move], flags: []) == [], "regression: DropPolicy rejects dropping folder into its own descendant")
+
+        // List View drag writer + drop onto blank area & subfolder row
+        guard let dndPane = destinationWindow.active else { return }
+        dndPane.setDiagnosticView(0)
+        dndPane.navigate(dndSubB)
+        _ = await waitUntil { dndPane.currentURL.standardizedFileURL == dndSubB.standardizedFileURL }
+        let listDropInfo = MockDraggingInfo(urls: [dndFile1], mask: [.copy, .move])
+        let listOp = dndPane.tableView(dndPane.diagnosticTable, validateDrop: listDropInfo, proposedRow: -1, proposedDropOperation: .on)
+        let listAccepted = dndPane.tableView(dndPane.diagnosticTable, acceptDrop: listDropInfo, row: -1, dropOperation: .on)
+        _ = await waitUntil { !destinationWindow.isWorking }
+        let dndFile1InB = dndSubB.appendingPathComponent("drag1.txt")
+        check(listOp == .move && listAccepted && !fm.fileExists(atPath: dndFile1.path) && fm.fileExists(atPath: dndFile1InB.path), "regression: list view drag-and-drop moves file into pane directory")
+        _ = await waitUntil { containsLocation(dndPane.diagnosticURLs, dndFile1InB) }
+        if let row = dndPane.diagnosticRow(of: dndFile1InB) {
+            let writerURL = dndPane.tableView(dndPane.diagnosticTable, pasteboardWriterForRow: row) as? URL
+            check(writerURL.map { containsLocation([$0], dndFile1InB) } == true, "regression: list view row provides NSURL pasteboard writer for dragging")
+        }
+
+        // Icon View drag writer + drop operation
+        dndPane.setDiagnosticView(1)
+        dndPane.navigate(dndSubA)
+        _ = await waitUntil { dndPane.currentURL.standardizedFileURL == dndSubA.standardizedFileURL }
+        let iconDropInfo = MockDraggingInfo(urls: [dndFile1InB], mask: [.copy, .move], location: NSPoint(x: 400, y: 400))
+        let iconEntered = dndPane.diagnosticIcons.draggingEntered(iconDropInfo)
+        let iconAccepted = dndPane.diagnosticIcons.performDragOperation(iconDropInfo)
+        _ = await waitUntil { !destinationWindow.isWorking }
+        check(iconEntered == .move && iconAccepted && fm.fileExists(atPath: dndFile1.path) && !fm.fileExists(atPath: dndFile1InB.path), "regression: icon view drag-and-drop moves file into directory")
+
+        // Column View drop operation
+        dndPane.setDiagnosticView(2)
+        dndPane.navigate(dndSubB)
+        _ = await waitUntil { dndPane.diagnosticColumnTable != nil }
+        if let colTable = dndPane.diagnosticColumnTable, let colDelegate = colTable.delegate, let colDataSource = colTable.dataSource {
+            let colDropInfo = MockDraggingInfo(urls: [dndFile1], mask: [.copy, .move])
+            let colOp = colDataSource.tableView?(colTable, validateDrop: colDropInfo, proposedRow: -1, proposedDropOperation: .on) ?? []
+            let colAccepted = colDataSource.tableView?(colTable, acceptDrop: colDropInfo, row: -1, dropOperation: .on) ?? false
+            _ = await waitUntil { !destinationWindow.isWorking }
+            check(colOp == .move && colAccepted && fm.fileExists(atPath: dndFile1InB.path), "regression: column view drag-and-drop moves file into column directory")
+            _ = colDelegate
+        }
+        dndPane.setDiagnosticView(0)
+
+        // Pane Tab Button drop operation (dragging file onto another tab pill moves it into that tab's directory)
+        dndPane.navigate(dndSubB)
+        dndPane.newTab(dndSubA)
+        dndPane.selectTab(0)
+        let tabButtons = dndPane.diagnosticTabButtons
+        if tabButtons.count >= 2 {
+            let tabDropInfo = MockDraggingInfo(urls: [dndFile1InB], mask: [.copy, .move])
+            let tabOp = tabButtons[1].draggingEntered(tabDropInfo)
+            let tabAccepted = tabButtons[1].performDragOperation(tabDropInfo)
+            _ = await waitUntil { !destinationWindow.isWorking }
+            check(tabOp == .move && tabAccepted && fm.fileExists(atPath: dndFile1.path) && !fm.fileExists(atPath: dndFile1InB.path), "regression: dropping file onto a pane tab moves it into that tab's folder")
+        }
+        dndPane.closeOtherTabs(keeping: 0)
+
+        // Sidebar favorite folder drop operation
+        destinationWindow.state.favorites = [dndSubB.path]
+        destinationWindow.rebuildSidebar()
+        if let favRow = destinationWindow.sidebar.diagnosticRow(path: dndSubB.path) {
+            let sidebarDropInfo = MockDraggingInfo(urls: [dndFile1], mask: [.copy, .move])
+            let sideOp = destinationWindow.sidebar.tableView(destinationWindow.sidebar.diagnosticTable, validateDrop: sidebarDropInfo, proposedRow: favRow, proposedDropOperation: .on)
+            let sideAccepted = destinationWindow.sidebar.tableView(destinationWindow.sidebar.diagnosticTable, acceptDrop: sidebarDropInfo, row: favRow, dropOperation: .on)
+            _ = await waitUntil { !destinationWindow.isWorking }
+            check(sideOp == .move && sideAccepted && fm.fileExists(atPath: dndFile1InB.path), "regression: dropping file onto sidebar folder moves it into that folder")
+        }
+        _ = dndRoot
+
         let tagDirectory = try directory("标签重命名范围")
         let nestedDirectory = tagDirectory.appendingPathComponent("nested", isDirectory: true)
         try fm.createDirectory(at: nestedDirectory, withIntermediateDirectories: true)
@@ -300,8 +420,63 @@ import PaneFlowCore
         try fm.setAttributes([.immutable: true], ofItemAtPath: locked.path)
         defer { try? fm.setAttributes([.immutable: false], ofItemAtPath: locked.path) }
         destinationWindow.state.customTags = [partialOld]; destinationWindow.state.removedTags = []
+        let partialStarted = Date()
+        func partialSnapshot() -> [String: Any] {
+            var lockedStat = stat()
+            let statSucceeded = lstat(locked.path, &lockedStat) == 0
+            let attributes = try? fm.attributesOfItem(atPath: locked.path)
+            return [
+                "elapsedSeconds": Date().timeIntervalSince(partialStarted),
+                "isWorking": destinationWindow.isWorking,
+                "lastTaskError": destinationWindow.lastTaskError?.localizedDescription ?? "",
+                "writableTags": (try? URL(fileURLWithPath: writable.path).resourceValues(forKeys: [.tagNamesKey]).tagNames) ?? [],
+                "lockedTags": (try? URL(fileURLWithPath: locked.path).resourceValues(forKeys: [.tagNamesKey]).tagNames) ?? [],
+                "sidebarTags": destinationWindow.state.customTags ?? [],
+                "removedTags": destinationWindow.state.removedTags ?? [],
+                "immutableAttribute": (attributes?[.immutable] as? NSNumber)?.boolValue ?? false,
+                "statSucceeded": statSucceeded,
+                "statFlags": statSucceeded ? Int(lockedStat.st_flags) : -1,
+                "hasUserImmutableFlag": statSucceeded && (lockedStat.st_flags & UInt32(UF_IMMUTABLE)) != 0,
+                "taskErrors": taskErrors
+            ]
+        }
+        let beforePartialRename = partialSnapshot()
         destinationWindow.renameTag(partialOld, to: partialNew, searchScopes: [partialTags])
-        _ = await waitUntil { !destinationWindow.isWorking }
+        let initialFinished = await waitUntil { !destinationWindow.isWorking }
+        let initialPartialSnapshot = partialSnapshot()
+        let additionalWaitStarted = Date()
+        if !initialFinished {
+            // Keep the failure fixture locked until the task has actually finished. Otherwise a
+            // slow task can see the retry's unlocked file and turn partial failure into success.
+            let deadline = additionalWaitStarted.addingTimeInterval(25)
+            while destinationWindow.isWorking && Date() < deadline {
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
+        }
+        let partialFinished = !destinationWindow.isWorking
+        var partialDiagnostic: [String: Any] = [
+            "startedAt": ISO8601DateFormatter().string(from: partialStarted),
+            "initialFinished": initialFinished,
+            "initialWaitSeconds": (initialPartialSnapshot["elapsedSeconds"] as? Double) ?? -1,
+            "additionalWaitSeconds": Date().timeIntervalSince(additionalWaitStarted),
+            "finalFinished": partialFinished,
+            "oldTag": partialOld,
+            "newTag": partialNew,
+            "before": beforePartialRename,
+            "initial": initialPartialSnapshot,
+            "final": partialSnapshot()
+        ]
+        func writePartialDiagnostic() throws {
+            guard let output = SmokeCheck.output else { return }
+            let data = try JSONSerialization.data(withJSONObject: partialDiagnostic, options: [.prettyPrinted, .sortedKeys])
+            try data.write(to: output.appendingPathComponent("partial-tag-rename-diagnostic.json"), options: .atomic)
+        }
+        try writePartialDiagnostic()
+        check(partialFinished, "regression: partial tag rename completes before inspecting or unlocking its fixture")
+        guard partialFinished else {
+            throw NSError(domain: "PaneFlow.Regression", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "Partial tag rename did not finish within the initial wait plus 25 additional seconds; diagnostic recorded before fixture cleanup."])
+        }
         let goodTags = try URL(fileURLWithPath: writable.path).resourceValues(forKeys: [.tagNamesKey]).tagNames ?? []
         let lockedTags = try URL(fileURLWithPath: locked.path).resourceValues(forKeys: [.tagNamesKey]).tagNames ?? []
         let partialSidebar = destinationWindow.state.customTags ?? []
@@ -312,6 +487,8 @@ import PaneFlowCore
         _ = await waitUntil { !destinationWindow.isWorking }
         let retriedTags = try URL(fileURLWithPath: locked.path).resourceValues(forKeys: [.tagNamesKey]).tagNames ?? []
         check(destinationWindow.lastTaskError == nil && retriedTags.contains(partialNew), "regression: partial tag rename can retry remaining file")
+        partialDiagnostic["afterRetry"] = partialSnapshot()
+        try writePartialDiagnostic()
 
         let colorFile = try file(tagDirectory, "colored.txt")
         func writeRawTags(_ raw: [String]) throws {
@@ -346,6 +523,81 @@ import PaneFlowCore
             let tags = try URL(fileURLWithPath: globalFile.path).resourceValues(forKeys: [.tagNamesKey]).tagNames ?? []
             check(tags.contains(globalNew) && !tags.contains(globalOld), "regression: default tag rename updates unindexed item in open directory")
         }
+
+        // Verify configurable default layout for new workspaces (4-pane grid vs 2-pane vs others)
+        let savedDefaultLayout = controller.defaultWorkspaceLayout
+        controller.defaultWorkspaceLayout = 5 // 四宫格 (2×2)
+        controller.newWorkspace(nil)
+        check(controller.state.workspaces.last?.layout == 5 && controller.panes.count == 4, "regression: newWorkspace uses configured 4-grid default layout")
+        controller.closeWorkspace(at: controller.state.selected)
+        controller.defaultWorkspaceLayout = 1 // 左右双栏
+        controller.newWorkspace(nil)
+        check(controller.state.workspaces.last?.layout == 1 && controller.panes.count == 2, "regression: newWorkspace uses configured 2-pane default layout")
+        controller.closeWorkspace(at: controller.state.selected)
+        controller.defaultWorkspaceLayout = savedDefaultLayout
+
+        // Verify clicking sidebar tag displays tagged folders and files across directories and goUp exits tag filter
+        _ = try directory("跨目录标签测试")
+        let taggedFolder = try directory("跨目录标签测试/被标记的文件夹")
+        let taggedFileInSub = try file(taggedFolder, "被标记的文件.txt")
+        let sidebarTag = "PaneFlow-smoke-cross-tag-" + UUID().uuidString
+        try TagColorHelper.applyTagsWithFinderColors([sidebarTag], to: taggedFolder)
+        try TagColorHelper.applyTagsWithFinderColors([sidebarTag], to: taggedFileInSub)
+        if let activePane = controller.active {
+            let startDir = activePane.currentURL
+            activePane.showTag(sidebarTag)
+            check(await waitUntil {
+                containsLocation(activePane.diagnosticURLs, taggedFolder)
+                    && containsLocation(activePane.diagnosticURLs, taggedFileInSub)
+            }, "regression: clicking tag displays both tagged folders and tagged files across directories")
+            activePane.diagnosticSelect([taggedFolder])
+            check(DropPolicy.canonical(activePane.displayedAddressURL) == DropPolicy.canonical(taggedFolder.deletingLastPathComponent()), "regression: address bar reflects selected item's parent directory in tag view")
+            activePane.goUp()
+            check(activePane.selectedTag == nil && DropPolicy.canonical(activePane.currentURL) == DropPolicy.canonical(startDir), "regression: goUp in tag view exits tag filter back to current directory")
+        }
+
+        // Verify pasting directly into a selected subfolder
+        let subfolderPasteRoot = try directory("子文件夹粘贴测试")
+        let targetSubfolder = try directory("子文件夹粘贴测试/目标子目录")
+        let pasteSrcFile = try file(subfolderPasteRoot, "to-subfolder.txt")
+        _ = clipboard.write([pasteSrcFile], cut: false)
+        destinationWindow.pasteItems(to: targetSubfolder, forceMove: false)
+        _ = await waitUntil { !destinationWindow.isWorking }
+        check(fm.fileExists(atPath: targetSubfolder.appendingPathComponent("to-subfolder.txt").path), "regression: paste into selected subfolder copies file directly into that subfolder")
+
         check(taskErrors.count >= 3, "regression: failed and rejected tasks report their errors")
     }
+}
+
+private final class MockDraggingInfo: NSObject, NSDraggingInfo {
+    let draggingPasteboard: NSPasteboard
+    let draggingSourceOperationMask: NSDragOperation
+    let draggingLocation: NSPoint
+
+    init(urls: [URL], mask: NSDragOperation, location: NSPoint = .zero) {
+        let pb = NSPasteboard.withUniqueName()
+        pb.clearContents()
+        _ = pb.writeObjects(urls as [NSURL])
+        self.draggingPasteboard = pb
+        self.draggingSourceOperationMask = mask
+        self.draggingLocation = location
+        super.init()
+    }
+
+    deinit {
+        draggingPasteboard.releaseGlobally()
+    }
+
+    var draggingDestinationWindow: NSWindow? { nil }
+    var draggedImageLocation: NSPoint { draggingLocation }
+    var draggedImage: NSImage? { nil }
+    var draggingSource: Any? { nil }
+    var draggingSequenceNumber: Int { 1 }
+    func slideDraggedImage(to screenPoint: NSPoint) {}
+    var animatesToDestination: Bool = false
+    var draggingFormation: NSDraggingFormation = .default
+    var numberOfValidItemsForDrop: Int = 1
+    func enumerateDraggingItems(options enumOpts: NSDraggingItemEnumerationOptions = [], for view: NSView?, classes classArray: [AnyClass], searchOptions: [NSPasteboard.ReadingOptionKey: Any] = [:], using block: @escaping (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {}
+    var springLoadingHighlight: NSSpringLoadingHighlight { .none }
+    func resetSpringLoading() {}
 }

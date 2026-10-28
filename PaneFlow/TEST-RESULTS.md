@@ -95,3 +95,62 @@ UNVERIFIED 项为 Spotlight 未在 6 秒内返回另一文件夹中新标记的�
 界面布局、配色、字体与图标保持原样。原应用与 0.3.1 的 ICNS SHA-256 均为 `b16c30388b2561d2c52f84299856df23a2212bee6e6d3e8aa2c46c2a6c29d904`。产物 `dist/PaneFlow.app` 为 0.3.1（build 4），`codesign --verify --deep --strict` 通过，仍为本机 ad-hoc 签名。
 
 证据：[核心测试](../research/evidence/paneflow-0.3.1/core-tests.txt)、[release 构建](../research/evidence/paneflow-0.3.1/release-build.txt)、[完整应用检查](../research/evidence/paneflow-0.3.1/ui-smoke.txt)、[机器可读记录及源码哈希](../research/evidence/paneflow-0.3.1/validation.json)、[浅色快照](../research/evidence/paneflow-0.3.1/app-light.png)、[深色快照](../research/evidence/paneflow-0.3.1/app-dark.png)。
+
+## 0.3.2 地址输入与标签目标回归
+
+2026-10-28（北京时间），当前源码完整编译和 release 构建通过。**33 项 XCTest、0 失败**，包括原有 19 项文件引擎测试及新增 14 项路径解析测试。完整应用回归正常退出（退出码 0）：**257 项 PASS、0 项 FAIL、0 项 ERROR、0 项 UNVERIFIED**，其中本次路径与标签专项检查 **84 项全部通过**。
+
+| 前次审查发现的 5 类遗漏 | 本次实际验证 |
+| --- | --- |
+| 带引号路径粘贴仍拼接旧地址 | 使用真实地址栏编辑器，在原地址末尾且无选中文本时粘贴双引号、单引号、标签前缀加引号及 file URL，均整段替换并进入目标 |
+| 终端转义支持不完整 | 空格、美元符号、方括号、括号、与号、单引号拼接、双引号与反斜杠规则通过；本应用生成的含单引号终端路径可以回读 |
+| 合法路径中的中点被误截断 | 实际创建 `a · /tmp` 目录，完整路径和带标签前缀路径均进入该目录；不存在路径不会通过截取已有 `/tmp` 后缀返回成功 |
+| 右键菜单和快捷键仍使用旧目录 | 标签单文件、单目录、多结果、单选和多选场景下，核对栏内/工具栏解析、右键子菜单实际携带的 URL、地址复制与无选中路径复制，均使用预期目标；保留多选复制多路径和编辑器打开多项 |
+| 多结果共同目录为根目录时回退旧目录 | 在 `/Users` 工作区与 `/private` 临时目录创建实际带标签夹具，无选中与多选均显示 `/`，终端和编辑器目标一致 |
+
+额外覆盖了真实尾空格目录与去掉空格后的同名目录同时存在时的解析和粘贴、Unicode、本地 `file://localhost`、URL 百分号只解码一次、真实引号/反斜杠/百分号文件名优先，以及不执行 shell 变量或命令。标签专项夹具通过现有记录接口提供候选，避免将 Spotlight 索引延迟混入路径语义测试。
+
+验证使用独立 bundle identifier 的应用副本、隔离偏好、独立窗口和私有剪贴板；未改变用户文件、系统剪贴板、Finder 偏好或默认应用。终端与编辑器检查的是公共目标解析和右键子菜单实际传入的 URL，本次未启动外部应用。首次鼠标点击全选逻辑保持原样，实际地址栏聚焦后的全选已验证。
+
+`dist/PaneFlow.app` 已更新为 **0.3.2（build 5）**，`codesign --verify --deep --strict` 通过，仍为本机 ad-hoc 签名。布局、配色、字体及图标未调整；ICNS SHA-256 仍为 `b16c30388b2561d2c52f84299856df23a2212bee6e6d3e8aa2c46c2a6c29d904`。
+
+证据：[核心测试](../research/evidence/paneflow-0.3.2/core-tests.txt)、[release 构建](../research/evidence/paneflow-0.3.2/release-build.txt)、[应用回归](../research/evidence/paneflow-0.3.2/smoke/ui-smoke.txt)、[源码与产物记录](../research/evidence/paneflow-0.3.2/validation.json)、[浅色快照](../research/evidence/paneflow-0.3.2/smoke/app-light.png)、[深色快照](../research/evidence/paneflow-0.3.2/smoke/app-dark.png)。
+
+## 0.3.3 标签地址显示上一级目录
+
+2026-10-28（北京时间），按用户明确的规则修正：标签列表显示 `Documents/work` 时，地址栏显示 `Documents`。单项结果或单选项目使用其父目录，多项取各项父目录的共同目录；真正进入 `work` 后，普通目录地址才显示 `Documents/work`。此前 0.3.2 的相关断言验证的是项目自身路径，未覆盖这条父目录规则，现已替换为父目录断言。切换到新标签时清空旧列表选择，防止旧行号意外选择新结果。
+
+通过实际 `SourceSidebar` 表格选择通知及现有回调加载标签：先在不同的 `origin` 目录选中旧文件，再选择标签，确认旧选择清空、列表仍为 `work`、实际地址控件和复制内容为 `Documents`、顶部提示及无选中时的终端/编辑器目标也为 `Documents`。选中和取消选中 `work` 后地址保持父目录，调用与双击相同的打开入口进入 `work` 后地址显示 `work`。多项、父子项目和共同根目录场景也已覆盖。
+
+release 构建通过，最终完整应用回归正常退出（退出码 0）：**269 项 PASS、0 项 FAIL、0 项 ERROR、0 项 UNVERIFIED**，其中路径专项 **95 项全部通过**。文件引擎和路径解析源码及 XCTest 文件的哈希与 0.3.2 一致，本轮未重复运行未修改的 33 项核心测试。
+
+首轮完整回归为 266 PASS、2 FAIL；父目录专项 95 项均通过，失败的是既有「锁定文件的部分标签重命名」两条断言。检查发现该测试忽略了 5 秒等待的返回值，可能在任务未完成时读取状态并提前解锁，现增加完成检查、保持锁定的有界等待及状态记录，原有两条语义断言保持。复跑中任务在约 0.058 秒内完成，实际 immutable 标志有效，锁定项保留旧标签、可写项更新、解锁后重试均通过；没有用到追加等待。首轮精确触发原因未捕获，不能断言已证明由超时导致。首轮日志与夹具保存在 `first-run/`。
+
+`dist/PaneFlow.app` 已更新为 **0.3.3（build 6）**，签名校验通过。样式与图标未改，使用隔离应用、测试文件及私有剪贴板验证；未修改用户文件或系统偏好。外部终端/编辑器仍只核对实际传入目标，未启动。
+
+证据：[实际地址 JSON](../research/evidence/paneflow-0.3.3/smoke/tag-parent-address.json)、[对应界面](../research/evidence/paneflow-0.3.3/smoke/tag-parent-address.png)、[最终回归](../research/evidence/paneflow-0.3.3/smoke/ui-smoke.txt)、[重命名诊断](../research/evidence/paneflow-0.3.3/smoke/partial-tag-rename-diagnostic.json)、[首轮回归](../research/evidence/paneflow-0.3.3/first-run/smoke/ui-smoke.txt)、[产物与源码记录](../research/evidence/paneflow-0.3.3/validation.json)。
+
+## 0.3.4 访达对照清单修复
+
+2026-10-28（北京时间），完成访达对照审查的 **F01–F14 共 14 类问题**修复，并补齐排序、升降序及隐藏设置的标签页/会话恢复。完整 release 构建通过；**47 项 XCTest、0 失败**（原文件引擎 19、路径输入 14、文件安全 14）；完整应用回归正常退出（退出码 0）：**399 项 PASS、0 项 FAIL、0 项 ERROR、0 项 UNVERIFIED**。
+
+其中本次新增 **130 项应用检查**：文件安全 26、视图与分栏 36、标签与系统集成 47、打开与搜索 21。此前 95 项路径专项仍全部通过。使用真实 AppKit 控制器、表格/图标选择、目录 watcher、临时文件和私有剪贴板验证；不是仅修改诊断选择或比对源代码。
+
+| 清单 | 实际验证 |
+| --- | --- |
+| F01 撤销 | 原文件被同名文件替换后两次撤销均拒绝；部分撤销重试及批处理结束前替换保留原身份；正常内容编辑和目录新增子项仍可撤销 |
+| F02 标签操作目标 | 模板、新建文件/目录、收藏、访达菜单使用结果实际父目录；空结果/跨父目录结果拒绝隐式写入；新建位置持续反馈 |
+| F03–F06 选择与导航 | 列表/图标/画廊/分栏保持选择；分栏展开文件夹后仍可操作；真实 watcher 与异步筛选刷新保持 URL 选择；前后历史、分支清除及程序恢复不污染历史 |
+| F07 多选打开 | 四种视图均提交全部文稿，混合选择中的多个目录分别进入独立标签页；Command-O/Command-Down 与 Command-双击行为区分 |
+| F08 隐藏过滤 | 标签缓存及异步结果过滤点文件、隐藏标记和隐藏祖先，显示/隐藏切换可恢复 |
+| F09 快速标签 | 真实 immutable 文件注入失败，混合成功、全失败、清除失败与解锁重试均核对实际元数据及提示；混合标签仍可清除 |
+| F10 默认关联反馈 | 使用注入的成功/失败回调核对状态，失败不再显示成功；没有更改实际系统关联 |
+| F11 搜索定位 | 四种视图定位并选中准确文件，清除旧筛选；目录结果在列表中选中；已删除结果和过期索引安全处理 |
+| F12–F13 名称兼容 | 本机大小写不敏感卷的单个/批量仅改大小写成功并可回滚；硬链接与真实冲突仍受保护；文件系统允许的长中文名称可创建和重命名 |
+| F14 链接拖放 | 合法符号链接复制进入其目标目录后仍为链接；真实目录及目标别名的递归保护保留 |
+
+撤销身份使用每项操作完成时捕获的文件对象，重试不会重新学习替换文件。事件描述符有动态预算：根据系统软限制保留正常 I/O 资源，每次操作和历史各最多 1024 项；本次实际预算为 1024。超额任务照常执行，但不记录不完整撤销并在 footer 提示；新操作优先淘汰最旧完整历史，闭窗释放资源。外部原子保存替换文件对象时也会安全拒绝撤销。不声称为非协作进程在最后身份核验与移动间的极窄竞态提供事务保证。
+
+`dist/PaneFlow.app` 已更新为 **0.3.4（build 7）**，`codesign --verify --deep --strict` 通过。布局、配色、字体与图标保持，ICNS SHA-256 仍为 `b16c30388b2561d2c52f84299856df23a2212bee6e6d3e8aa2c46c2a6c29d904`。文稿外部打开使用记录回调，默认关联使用注入回调；未实际启动外部编辑器或更改系统默认。真实废纸篓恢复、远程断连、iCloud 占位下载和 AirDrop 交付未在本轮新增验收。
+
+证据：[核心测试](../research/evidence/paneflow-0.3.4/core-tests.txt)、[发布构建](../research/evidence/paneflow-0.3.4/release-build.txt)、[完整应用回归](../research/evidence/paneflow-0.3.4/smoke/ui-smoke.txt)、[14 类修复与检查映射](../research/evidence/paneflow-0.3.4/validation.json)、[浅色快照](../research/evidence/paneflow-0.3.4/smoke/app-light.png)、[深色快照](../research/evidence/paneflow-0.3.4/smoke/app-dark.png)。

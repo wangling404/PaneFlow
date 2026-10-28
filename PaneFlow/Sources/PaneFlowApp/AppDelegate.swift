@@ -84,7 +84,9 @@ private final class IndexedTagSearch {
         await withCheckedContinuation { continuation in
             self.continuation = continuation
             query.searchScopes = [NSMetadataQueryLocalComputerScope]
-            query.predicate = NSPredicate(format: "ANY %K == %@", "kMDItemUserTags", tag)
+            let escaped = tag.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+            query.predicate = NSPredicate(fromMetadataQueryString: "kMDItemUserTags == \"\(escaped)\"cdw || kMDItemUserTags == '*'")
+                ?? NSPredicate(format: "ANY %K == %@", "kMDItemUserTags", tag)
             token = NotificationCenter.default.addObserver(forName: .NSMetadataQueryDidFinishGathering, object: query, queue: .main) { [weak self] _ in
                 Task { @MainActor in self?.finish(complete: true) }
             }
@@ -180,6 +182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ("新建窗格标签页", "newPaneTab:", "t", [.command, .option]),
             ("关闭窗格标签页", "closePaneTab:", "w", [.command, .option]),
             ("-", "", "", c),
+            ("打开", "openSelectedItems:", "o", c),
             ("新建文件夹", "newFolder:", "n", [.command, .shift]),
             ("新建文件", "newFile:", "n", [.command, .option]),
             ("重命名…", "renameFiles:", "r", c),
@@ -199,13 +202,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ("编辑标签…", "editTags:", "", c)
         ])
         menu("显示", [
+            ("列表视图", "viewModeList:", "1", c),
+            ("图标视图", "viewModeIcons:", "2", c),
+            ("分栏视图", "viewModeColumns:", "3", c),
+            ("画廊视图", "viewModeGallery:", "4", c),
+            ("-", "", "", c),
             ("显示隐藏文件", "toggleHidden:", ".", [.command, .shift]),
             ("刷新", "refreshFiles:", "r", [.command, .shift]),
             ("快速查看", "previewFiles:", "y", c),
             ("-", "", "", c),
             ("单窗格", "layoutOne:", "1", [.command, .option]),
             ("双窗格", "layoutTwo:", "2", [.command, .option]),
-            ("四窗格", "layoutFour:", "4", [.command, .option])
+            ("四窗格（四宫格）", "layoutFour:", "4", [.command, .option]),
+            ("将当前布局设为新建工作区默认", "setCurrentLayoutAsDefaultForNewWorkspace:", "", c)
         ])
         menu("前往", [
             ("前往文件夹…", "goToFolder:", "g", [.command, .shift]),
@@ -248,11 +257,12 @@ struct SessionState: Codable {
     var stash: [String]
     var customTags: [String]? = nil
     var removedTags: [String]? = nil
+    var defaultLayout: Int? = nil
 }
 
 final class TopAlignedStack: NSStackView { override var isFlipped: Bool { true } }
 
-final class FileWindow: NSWindowController, NSWindowDelegate {
+final class FileWindow: NSWindowController, NSWindowDelegate, NSMenuItemValidation {
     // Twelve window layouts for arranging browser panes.
     static let layouts: [[Int]] = [[1], [1, 1], [2], [1, 1, 1], [3], [2, 2], [1, 2], [2, 1], [1, 1, 1, 1], [4], [1, 3], [3, 1]]
     static let layoutNames = ["单窗格", "左右双栏", "上下双栏", "三列", "三行", "四宫格", "左一右二", "左二右一", "四列", "四行", "左一右三", "左三右一"]
@@ -262,7 +272,42 @@ final class FileWindow: NSWindowController, NSWindowDelegate {
     let root = NSView(), body = BorderlessSplitView(), gridHost = RoundedGridContainerView()
     let sidebar = SourceSidebar()
     let tabs = NSStackView()
+    let defaultLayoutButton = NSButton()
     let activePaneIndicatorLabel = NSTextField(labelWithString: "")
+
+    var defaultWorkspaceLayout: Int {
+        get {
+            if let explicit = state.defaultLayout, Self.layouts.indices.contains(explicit) {
+                return explicit
+            }
+            if let stored = SmokeCheck.preferences.object(forKey: "default.workspace.layout") as? Int,
+               Self.layouts.indices.contains(stored) {
+                return stored
+            }
+            return 5 // 默认四宫格 (2×2)，用户可在顶部工作区栏或布局菜单随时修改
+        }
+        set {
+            let clamped = min(max(newValue, 0), Self.layouts.count - 1)
+            state.defaultLayout = clamped
+            SmokeCheck.preferences.set(clamped, forKey: "default.workspace.layout")
+            updateDefaultLayoutButtonTitle()
+            saveSession()
+            updateToolbarState()
+        }
+    }
+
+    func updateDefaultLayoutButtonTitle() {
+        let idx = defaultWorkspaceLayout
+        let name = Self.layoutNames[idx]
+        defaultLayoutButton.title = " 新建默认：\(name) ▾"
+        defaultLayoutButton.image = NSImage(systemSymbolName: Self.layoutSymbols[idx], accessibilityDescription: "新建工作区默认布局")
+        defaultLayoutButton.toolTip = "点击设置「+ 新建」工作区时的默认分栏布局（当前默认：\(name)）"
+    }
+
+    @objc func showDefaultWorkspaceLayoutPopup(_ sender: NSButton) {
+        let menu = buildDefaultWorkspaceLayoutMenu()
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 2), in: sender)
+    }
     let footer = NSTextField(labelWithString: "就绪")
     weak var toolbarSearch: NSSearchField?
     weak var viewModeControl: NSSegmentedControl?
@@ -271,7 +316,7 @@ final class FileWindow: NSWindowController, NSWindowDelegate {
     weak var editorToolbar: NSMenuToolbarItem?
     let layoutPicker = NSPopUpButton()
     var logs: [String] = []
-    var undoStack: [[(URL, URL)]] = []
+    var undoStack: [[FileUndoItem]] = []
     var isWorking = false
     let clipboard: FileClipboard
     private(set) var lastTaskError: Error?
@@ -335,12 +380,25 @@ final class FileWindow: NSWindowController, NSWindowDelegate {
         add.isBordered = false; add.bezelStyle = .inline
         add.font = .systemFont(ofSize: 11, weight: .medium)
         add.contentTintColor = .secondaryLabelColor
-        add.toolTip = "新建工作区 ⌘T"
+        add.toolTip = "新建工作区 ⌘T（按右侧设置的默认布局创建）"
+
+        defaultLayoutButton.target = self
+        defaultLayoutButton.action = #selector(showDefaultWorkspaceLayoutPopup(_:))
+        defaultLayoutButton.imagePosition = .imageLeading
+        defaultLayoutButton.isBordered = false
+        defaultLayoutButton.bezelStyle = .inline
+        defaultLayoutButton.font = .systemFont(ofSize: 11, weight: .regular)
+        defaultLayoutButton.contentTintColor = .tertiaryLabelColor
+        defaultLayoutButton.wantsLayer = true
+        defaultLayoutButton.layer?.cornerRadius = 5
+        defaultLayoutButton.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.04).cgColor
+        updateDefaultLayoutButtonTitle()
+
         let fill = NSView(); fill.setContentHuggingPriority(.defaultLow, for: .horizontal)
         activePaneIndicatorLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         activePaneIndicatorLabel.textColor = .secondaryLabelColor
         activePaneIndicatorLabel.setContentHuggingPriority(.required, for: .horizontal)
-        let workspaceStack = NSStackView(views: [workspaceLabel, tabs, add, fill, activePaneIndicatorLabel])
+        let workspaceStack = NSStackView(views: [workspaceLabel, tabs, add, defaultLayoutButton, fill, activePaneIndicatorLabel])
         workspaceStack.spacing = 8; workspaceStack.translatesAutoresizingMaskIntoConstraints = false
         workspaceBar.addSubview(workspaceStack)
         NSLayoutConstraint.activate([
@@ -440,6 +498,60 @@ final class FileWindow: NSWindowController, NSWindowDelegate {
     func syncFinderTagsFromSystem() {
         finderTagQuery?.stop()
         if let token = finderTagToken { NotificationCenter.default.removeObserver(token) }
+        let isSmoke = SmokeCheck.output != nil
+        let seedDirs: [URL] = {
+            if isSmoke { return [] }
+            let home = FileManager.default.homeDirectoryForCurrentUser
+            var dirs: [URL] = [
+                home.appendingPathComponent("Documents"),
+                home.appendingPathComponent("Desktop"),
+                home.appendingPathComponent("Downloads")
+            ]
+            for fav in state.favorites { dirs.append(URL(fileURLWithPath: fav)) }
+            for ws in state.workspaces {
+                for p in ws.paths where !p.isEmpty { dirs.append(URL(fileURLWithPath: p)) }
+            }
+            return dirs
+        }()
+        if !seedDirs.isEmpty {
+            Task.detached(priority: .utility) {
+                var discovered = Set<String>()
+                let fm = FileManager.default
+                var seenDirs = Set<String>()
+                for rootDir in seedDirs {
+                    let rootKey = rootDir.resolvingSymlinksInPath().standardizedFileURL.path
+                    guard seenDirs.insert(rootKey).inserted else { continue }
+                    for name in TagColorHelper.harvestFinderTags(from: rootDir) where !name.hasPrefix("PaneFlow-smoke-") {
+                        discovered.insert(name)
+                    }
+                    guard let level1 = try? fm.contentsOfDirectory(at: rootDir, includingPropertiesForKeys: [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey, .tagNamesKey], options: [.skipsHiddenFiles]) else { continue }
+                    for child1 in level1.prefix(200) {
+                        for name in TagColorHelper.harvestFinderTags(from: child1) where !name.hasPrefix("PaneFlow-smoke-") {
+                            discovered.insert(name)
+                        }
+                        if let v = try? child1.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey]),
+                           v.isDirectory == true, v.isPackage != true, v.isSymbolicLink != true,
+                           let level2 = try? fm.contentsOfDirectory(at: child1, includingPropertiesForKeys: [.tagNamesKey], options: [.skipsHiddenFiles]) {
+                            for child2 in level2.prefix(200) {
+                                for name in TagColorHelper.harvestFinderTags(from: child2) where !name.hasPrefix("PaneFlow-smoke-") {
+                                    discovered.insert(name)
+                                }
+                            }
+                        }
+                    }
+                }
+                let finalDiscovered = discovered
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.discoveredTags.formUnion(finalDiscovered)
+                    self.rebuildSidebar()
+                    for pane in self.panes {
+                        if pane.selectedTag != nil { pane.refresh() }
+                        else { pane.view.needsDisplay = true }
+                    }
+                }
+            }
+        }
         let query = NSMetadataQuery()
         query.searchScopes = [NSMetadataQueryLocalComputerScope]
         query.predicate = NSPredicate(fromMetadataQueryString: "kMDItemUserTags == '*'") ?? NSPredicate(format: "%K LIKE '*'", "kMDItemUserTags")
@@ -447,7 +559,7 @@ final class FileWindow: NSWindowController, NSWindowDelegate {
         finderTagToken = NotificationCenter.default.addObserver(forName: .NSMetadataQueryDidFinishGathering, object: query, queue: .main) { [weak self, weak query] _ in
             guard let self, let query else { return }
             query.disableUpdates()
-            let urls = query.results.prefix(300).compactMap { item -> URL? in
+            let urls = query.results.prefix(1500).compactMap { item -> URL? in
                 guard let md = item as? NSMetadataItem else { return nil }
                 if let path = md.value(forAttribute: NSMetadataItemPathKey) as? String {
                     return URL(fileURLWithPath: path)
@@ -468,7 +580,10 @@ final class FileWindow: NSWindowController, NSWindowDelegate {
                     guard let self else { return }
                     self.discoveredTags.formUnion(finalNames)
                     self.rebuildSidebar()
-                    self.panes.forEach { $0.view.needsDisplay = true }
+                    for pane in self.panes {
+                        if pane.selectedTag != nil { pane.refresh() }
+                        else { pane.view.needsDisplay = true }
+                    }
                 }
             }
         }
@@ -544,7 +659,7 @@ final class FileWindow: NSWindowController, NSWindowDelegate {
         if isWorking { message("文件任务仍在进行", "请等待任务完成后关闭窗口。"); return false }
         return true
     }
-    func windowWillClose(_ notification: Notification) { saveSession(); stopSearch() }
+    func windowWillClose(_ notification: Notification) { saveSession(); stopSearch(); undoStack.removeAll(); lastTaskError = nil }
 
     func buildWorkspace() {
         panes.removeAll(); active = nil; gridHost.subviews.forEach { $0.removeFromSuperview() }; clear(tabs)
@@ -558,6 +673,7 @@ final class FileWindow: NSWindowController, NSWindowDelegate {
             b.onRename = { [weak self] in self?.renameWorkspace(at: i) }
             b.onDuplicate = { [weak self] in self?.duplicateWorkspace(at: i) }
             b.onNewWorkspace = { [weak self] in self?.newWorkspace(nil) }
+            b.onBuildDefaultLayoutSubmenu = { [weak self] in self?.buildDefaultWorkspaceLayoutMenu() ?? NSMenu() }
             if state.workspaces.count > 1 {
                 b.closeButton.toolTip = i == state.selected ? "关闭当前工作区" : "关闭工作区「\(workspace.name)」"
                 b.onClose = { [weak self] in self?.closeWorkspace(at: i) }
@@ -587,6 +703,7 @@ final class FileWindow: NSWindowController, NSWindowDelegate {
                 let savedTabs = workspace.paneTabs.flatMap { index < $0.count ? $0[index] : nil }
                 let savedSelection = workspace.paneSelected.flatMap { index < $0.count ? $0[index] : nil } ?? 0
                 let pane = BrowserPane(url: URL(fileURLWithPath: path), tabs: savedTabs, selectedTab: savedSelection)
+                pane.filePasteboard = clipboard.pasteboard
                 pane.setPanePosition(index: index, total: totalCount)
                 panes.append(pane); index += 1
                 pane.onActivate = { [weak self] p in self?.activate(p) }
@@ -609,6 +726,7 @@ final class FileWindow: NSWindowController, NSWindowDelegate {
                 }
                 pane.onAction = { [weak self] action, p in self?.activate(p); self?.perform(action, pane: p) }
                 pane.onDropURLs = { [weak self] urls, destination, move in self?.transfer(urls, to: destination, move: move) }
+                pane.onContextOperationNotice = { [weak self] message in self?.footer.stringValue = message }
                 column.addArrangedSubview(pane.view)
             }
         }
@@ -655,7 +773,8 @@ final class FileWindow: NSWindowController, NSWindowDelegate {
         let layoutIdx = min(max(state.workspaces[state.selected].layout, 0), Self.layoutNames.count - 1)
         let layoutName = Self.layoutNames[layoutIdx]
         if let active, let idx = panes.firstIndex(where: { $0 === active }) {
-            let folder = active.currentURL.lastPathComponent.isEmpty ? "/" : active.currentURL.lastPathComponent
+            let displayURL = active.displayedAddressURL
+            let folder = displayURL.lastPathComponent.isEmpty ? "/" : displayURL.lastPathComponent
             activePaneIndicatorLabel.stringValue = panes.count > 1
                 ? "布局：\(layoutName) · 当前栏目：第 \(idx + 1)/\(panes.count) 栏（\(folder)）"
                 : "布局：\(layoutName) · 当前目录：\(folder)"
@@ -667,12 +786,25 @@ final class FileWindow: NSWindowController, NSWindowDelegate {
     @objc func sidebarGo(_ sender: NSButton) { if let path = sender.identifier?.rawValue { active?.navigate(URL(fileURLWithPath: path)) } }
     @objc func switchWorkspace(_ sender: NSButton) { snapshot(); state.selected = sender.tag; buildWorkspace() }
     @objc func changeLayout(_ sender: NSPopUpButton) { snapshot(); state.workspaces[state.selected].layout = sender.indexOfSelectedItem; buildWorkspace() }
+    @objc func viewModeList(_ sender: Any?) { active?.setViewMode(0); updateToolbarState() }
+    @objc func viewModeIcons(_ sender: Any?) { active?.setViewMode(1); updateToolbarState() }
+    @objc func viewModeColumns(_ sender: Any?) { active?.setViewMode(2); updateToolbarState() }
+    @objc func viewModeGallery(_ sender: Any?) { active?.setViewMode(3); updateToolbarState() }
+    @objc func openSelectedItems(_ sender: Any?) { active?.openSelected() }
+
     @objc func layoutOne(_ sender: Any?) { layoutPicker.selectItem(at: 0); changeLayout(layoutPicker) }
     @objc func layoutTwo(_ sender: Any?) { layoutPicker.selectItem(at: 1); changeLayout(layoutPicker) }
     @objc func layoutFour(_ sender: Any?) { layoutPicker.selectItem(at: 5); changeLayout(layoutPicker) }
     @objc func newWorkspace(_ sender: Any?) {
+        createNewWorkspace(withLayout: defaultWorkspaceLayout)
+    }
+    func createNewWorkspace(withLayout layoutIndex: Int) {
         snapshot()
-        state.workspaces.append(WorkspaceState(name: "工作区 \(state.workspaces.count + 1)", layout: 1, paths: [active?.currentURL.path ?? NSHomeDirectory()]))
+        let layout = min(max(layoutIndex, 0), Self.layouts.count - 1)
+        let paneCount = max(1, Self.layouts[layout].reduce(0, +))
+        let basePath = active?.currentURL.path ?? NSHomeDirectory()
+        let initialPaths = Array(repeating: basePath, count: paneCount)
+        state.workspaces.append(WorkspaceState(name: "工作区 \(state.workspaces.count + 1)", layout: layout, paths: initialPaths))
         state.selected = state.workspaces.count - 1
         buildWorkspace()
     }
@@ -715,9 +847,12 @@ final class FileWindow: NSWindowController, NSWindowDelegate {
     @objc func newPaneTab(_ sender: Any?) { active?.newTab() }
     @objc func closePaneTab(_ sender: Any?) { if let pane = active { pane.closeTab(pane.selectedTab) } }
     @objc func copyCurrentPath(_ sender: Any?) {
+        copyCurrentPath(to: .general)
+    }
+    func copyCurrentPath(to pasteboard: NSPasteboard) {
         guard let pane = active else { return }; let urls = pane.selectedURLs
-        let paths = urls.isEmpty ? [pane.currentURL.path] : urls.map(\.path)
-        NSPasteboard.general.clearContents(); NSPasteboard.general.setString(paths.joined(separator: "\n"), forType: .string)
+        let paths = urls.isEmpty ? [pane.displayedAddressURL.path] : urls.map(\.path)
+        pasteboard.clearContents(); pasteboard.setString(paths.joined(separator: "\n"), forType: .string)
         footer.stringValue = "✓ 已拷贝\(paths.count == 1 ? "路径：\(paths[0])" : " \(paths.count) 个路径")"
     }
     @objc func saveWorkspace(_ sender: Any?) {
@@ -823,7 +958,7 @@ final class FileWindow: NSWindowController, NSWindowDelegate {
         if active?.selectedTag == tag, let current = active?.currentURL { active?.navigate(current) }
     }
     @objc func addFavorite(_ sender: Any?) {
-        guard let path = active?.currentURL.path else { return }
+        guard let path = active?.requireContextDirectory()?.path else { return }
         if !state.favorites.contains(path) { state.favorites.append(path) }
         saveSession(); rebuildSidebar()
         footer.stringValue = "✓ 已将「\(URL(fileURLWithPath: path).lastPathComponent)」添加到侧边栏收藏"
@@ -835,7 +970,8 @@ final class FileWindow: NSWindowController, NSWindowDelegate {
     }
     @objc func revealInFinder(_ sender: Any?) {
         guard let pane = active else { return }
-        pane.handleRevealOrOpenInFinder(targets: pane.selectedURLs.isEmpty ? [pane.currentURL] : pane.selectedURLs)
+        if !pane.selectedURLs.isEmpty { pane.handleRevealOrOpenInFinder(targets: pane.selectedURLs) }
+        else if let directory = pane.requireContextDirectory() { pane.handleRevealOrOpenInFinder(targets: [directory]) }
     }
     @objc func toggleDefaultFolderApp(_ sender: Any?) {
         if DefaultFolderAppManager.isPaneFlowDefaultForFolders {
@@ -854,19 +990,53 @@ final class FileWindow: NSWindowController, NSWindowDelegate {
         return alert.runModal() == .alertFirstButtonReturn ? field.stringValue : nil
     }
     func message(_ title: String, _ text: String) { let a = NSAlert(); a.messageText = title; a.informativeText = text; a.runModal() }
-    func recordUndo(_ inverse: [(URL, URL)]) {
-        let effective = inverse.filter { $0.0.standardizedFileURL != $0.1.standardizedFileURL }
-        if !effective.isEmpty { undoStack.append(effective) }
+    @discardableResult
+    func recordUndo(_ inverse: [(URL, URL)], captured: FileUndoCapture? = nil) -> String? {
+        let pairs = inverse.filter { $0.0.standardizedFileURL != $0.1.standardizedFileURL }
+        guard !pairs.isEmpty else { return nil }
+        guard pairs.count <= FileUndoCapture.maximumItems else {
+            let warning = "本次超过 \(FileUndoCapture.maximumItems) 项，未记录撤销；已完成项目保留。"
+            logs.append(warning); return warning
+        }
+        let effective: [FileUndoItem]
+        if let captured {
+            let recorded = pairs.compactMap { captured.recorded(current: $0.0, original: $0.1) }
+            guard recorded.count == pairs.count else {
+                let warning = "文件身份未完整记录，本次未记录撤销；文件操作结果保留。"
+                logs.append(warning); return warning
+            }
+            effective = recorded
+        } else { effective = pairs.map { FileUndoItem(current: $0.0, original: $0.1) } }
+        guard effective.allSatisfy({ $0.identity != nil }) else {
+            let warning = "无法可靠记录文件身份，本次未记录撤销；文件操作结果保留。"
+            logs.append(warning); return warning
+        }
+        while !undoStack.isEmpty && undoStack.reduce(0, { $0 + $1.count }) + effective.count > FileUndoCapture.maximumItems {
+            undoStack.removeFirst()
+        }
+        undoStack.append(effective)
+        return nil
     }
-    func nextUndoOperation() -> [(URL, URL)]? {
+    private func prepareUndoCaptureBudget() {
+        // Never release an in-progress capture. Only evict complete, oldest undo operations.
+        let windows = registeredWindowsIncludingSelf()
+        while FileIdentity.availableCaptureSlots < FileUndoCapture.maximumItems {
+            guard let oldest = windows.filter({ !$0.undoStack.isEmpty }).min(by: {
+                ($0.undoStack.first?.first?.recordedAt ?? .distantFuture) < ($1.undoStack.first?.first?.recordedAt ?? .distantFuture)
+            }) else { break }
+            oldest.undoStack.removeFirst()
+            oldest.logs.append("已释放较旧的撤销记录，为新文件操作保留身份记录资源。")
+        }
+    }
+    func nextUndoOperation() -> [FileUndoItem]? {
         while let inverse = undoStack.popLast() {
-            let effective = inverse.filter { $0.0.standardizedFileURL != $0.1.standardizedFileURL }
+            let effective = inverse.filter { !$0.isNoOp }
             if !effective.isEmpty { return effective }
         }
         return nil
     }
     @discardableResult
-    func runTask(_ title: String, operation: @escaping () async throws -> [(URL, URL)], completion: ((Result<[(URL, URL)], Error>) -> Void)? = nil) -> Bool {
+    func runTask(_ title: String, capturedUndo: FileUndoCapture? = nil, operation: @escaping () async throws -> [(URL, URL)], completion: ((Result<[(URL, URL)], Error>) -> Void)? = nil) -> Bool {
         guard !isWorking else {
             let error = NSError(domain: "PaneFlow.FileTask", code: 1, userInfo: [NSLocalizedDescriptionKey: "请等待当前文件任务完成。任务串行执行，避免操作相互覆盖。"])
             if let taskErrorHandler { taskErrorHandler("任务进行中", error) } else { message("任务进行中", error.localizedDescription) }
@@ -875,12 +1045,18 @@ final class FileWindow: NSWindowController, NSWindowDelegate {
         lastTaskError = nil; isWorking = true; footer.stringValue = "⏳ \(title)…"
         Task { @MainActor in
             do {
-                let inverse = try await operation(); recordUndo(inverse)
-                logs.append("✓ \(title)"); footer.stringValue = "✓ \(title)"
+                let inverse = try await operation(); let warning = recordUndo(inverse, captured: capturedUndo)
+                logs.append("✓ \(title)"); footer.stringValue = "✓ \(title)" + (warning.map { "；" + $0 } ?? "")
                 completion?(.success(inverse))
             } catch {
                 lastTaskError = error
-                if let partial = error as? PartialFileTaskError { recordUndo(partial.inverse) }
+                if let undoFailure = error as? FileUndoFailure {
+                    if !undoFailure.pending.isEmpty { undoStack.append(undoFailure.pending) }
+                    // The stack owns identity pins; retaining the same error must not keep pins
+                    // alive after that history is evicted or its window closes.
+                    lastTaskError = NSError(domain: "PaneFlow.Undo", code: 1,
+                                            userInfo: [NSLocalizedDescriptionKey: undoFailure.localizedDescription])
+                } else if let partial = error as? PartialFileTaskError { recordUndo(partial.inverse, captured: capturedUndo) }
                 logs.append("✗ \(title)：\(error.localizedDescription)"); footer.stringValue = "任务失败；已完成项目可能已生效，请查看记录"
                 completion?(.failure(error))
                 if let taskErrorHandler { taskErrorHandler(title + "未全部完成", error) } else { message(title + "未全部完成", error.localizedDescription) }
@@ -891,7 +1067,13 @@ final class FileWindow: NSWindowController, NSWindowDelegate {
     }
     @discardableResult
     func mutate(_ title: String, _ operation: @escaping () throws -> [(URL, URL)], completion: ((Result<[(URL, URL)], Error>) -> Void)? = nil) -> Bool {
-        runTask(title, operation: { try await Task.detached(priority: .userInitiated) { try operation() }.value }, completion: completion)
+        if !isWorking { prepareUndoCaptureBudget() }
+        let capture = FileUndoCapture()
+        return runTask(title, capturedUndo: capture, operation: {
+            try await Task.detached(priority: .userInitiated) {
+                try FileUndoRecording.$capture.withValue(capture) { try operation() }
+            }.value
+        }, completion: completion)
     }
     @discardableResult
     func transfer(_ urls: [URL], to directory: URL, move: Bool, completion: ((Result<[(URL, URL)], Error>) -> Void)? = nil) -> Bool {
@@ -900,6 +1082,12 @@ final class FileWindow: NSWindowController, NSWindowDelegate {
             var inverse: [(URL, URL)] = []; var completed: [String] = []
             do {
                 for source in urls {
+                    if DropPolicy.isSameFolder(source, directory) {
+                        // Like Finder: moving into the same folder is a no-op, copying creates a “副本”.
+                        // The (source, source) pair lets cut/paste consume the clipboard; recordUndo drops it.
+                        if move { inverse.append((source, source)) } else { _ = try FileOperations.duplicate(source) }
+                        completed.append(source.lastPathComponent); continue
+                    }
                     let result = try move ? FileOperations.move(source, to: directory) : FileOperations.copy(source, to: directory)
                     if move { inverse.append((result, source)) }
                     completed.append(source.lastPathComponent)
@@ -913,6 +1101,11 @@ final class FileWindow: NSWindowController, NSWindowDelegate {
         case "copy": copy(nil)
         case "cut": cut(nil)
         case "paste": paste(nil)
+        case "movePaste": movePaste(nil)
+        case "pasteIntoSelectedFolder":
+            if let folder = pane.selectedURLs.first { pasteItems(to: folder, forceMove: false) }
+        case "movePasteIntoSelectedFolder":
+            if let folder = pane.selectedURLs.first { pasteItems(to: folder, forceMove: true) }
         case "rename": renameFiles(nil)
         case "trash": trashFiles(nil)
         case "duplicate": duplicateFiles(nil)
@@ -924,7 +1117,9 @@ final class FileWindow: NSWindowController, NSWindowDelegate {
         case "stash": stashFiles(nil)
         case "terminal": openTerminal(nil)
         case "tags": editTags(nil)
-        case "reveal": pane.handleRevealOrOpenInFinder(targets: pane.selectedURLs.isEmpty ? [pane.currentURL] : pane.selectedURLs)
+        case "reveal":
+            if !pane.selectedURLs.isEmpty { pane.handleRevealOrOpenInFinder(targets: pane.selectedURLs) }
+            else if let directory = pane.requireContextDirectory() { pane.handleRevealOrOpenInFinder(targets: [directory]) }
         case "openWith": openWith()
         case "share": share()
         case "copyPath": copyCurrentPath(nil)
@@ -948,7 +1143,14 @@ final class FileWindow: NSWindowController, NSWindowDelegate {
     @objc func paste(_ sender: Any?) { pasteItems(forceMove: false) }
     @objc func movePaste(_ sender: Any?) { pasteItems(forceMove: true) }
     func pasteItems(forceMove: Bool) {
-        guard let directory = active?.currentURL else { return }
+        guard let pane = active else { return }
+        guard pane.selectedTag == nil else {
+            footer.stringValue = "当前为标签筛选结果视图，请先打开目标文件夹后再粘贴"
+            return
+        }
+        pasteItems(to: pane.currentURL, forceMove: forceMove)
+    }
+    func pasteItems(to directory: URL, forceMove: Bool) {
         let snapshot = clipboard.snapshot(forceMove: forceMove)
         guard !snapshot.urls.isEmpty else { return }
         if snapshot.move && clipboard.isMoving(snapshot) { footer.stringValue = "剪贴板文件正在移动，请等待完成后再粘贴"; return }
@@ -964,8 +1166,28 @@ final class FileWindow: NSWindowController, NSWindowDelegate {
         if accepted && snapshot.move { clipboard.beginMove(snapshot) }
     }
     @objc override func selectAll(_ sender: Any?) { active?.selectAllFiles() }
-    @objc func newFolder(_ sender: Any?) { guard let d = active?.currentURL, let name = prompt("新建文件夹", value: "新建文件夹") else { return }; mutate("新建文件夹") { _ = try FileOperations.createFolder(in: d, name: name); return [] } }
-    @objc func newFile(_ sender: Any?) { guard let d = active?.currentURL, let name = prompt("新建文件", value: "新建文本.txt") else { return }; mutate("新建文件") { _ = try FileOperations.createFile(in: d, name: name); return [] } }
+    @objc func newFolder(_ sender: Any?) {
+        guard let pane = active, pane.requireContextDirectory() != nil,
+              let name = prompt("新建文件夹", value: "新建文件夹") else { return }
+        createItem(named: name, directory: true, in: pane)
+    }
+    @objc func newFile(_ sender: Any?) {
+        guard let pane = active, pane.requireContextDirectory() != nil,
+              let name = prompt("新建文件", value: "新建文本.txt") else { return }
+        createItem(named: name, directory: false, in: pane)
+    }
+    func createItem(named name: String, directory isDirectory: Bool, in pane: BrowserPane) {
+        guard let target = pane.requireContextDirectory() else { return }
+        var created: URL?
+        mutate(isDirectory ? "新建文件夹" : "新建文件", {
+            created = try isDirectory ? FileOperations.createFolder(in: target, name: name) : FileOperations.createFile(in: target, name: name)
+            return []
+        }, completion: { [weak self, weak pane] result in
+            guard case .success = result, let created else { return }
+            if pane?.selectedTag == nil { pane?.pendingSelectURL = created.standardizedFileURL }
+            self?.footer.stringValue = "✓ 已创建：\(created.path)" + (pane?.selectedTag != nil ? "（当前标签列表仅显示已标记项目）" : "")
+        })
+    }
     @objc func renameFiles(_ sender: Any?) {
         guard let urls = active?.selectedURLs, !urls.isEmpty else { return }
         if urls.count == 1, let source = urls.first { guard let name = prompt("重命名", value: source.lastPathComponent) else { return }; mutate("重命名") { let target = try FileOperations.rename(source, to: name); return target.standardizedFileURL == source.standardizedFileURL ? [] : [(target, source)] }; return }
@@ -973,19 +1195,30 @@ final class FileWindow: NSWindowController, NSWindowDelegate {
         do { let plan = try FileOperations.batchRenamePlan(urls, find: find, replace: replace); let a = NSAlert(); a.messageText = "确认重命名 \(plan.count) 项"; a.informativeText = plan.prefix(30).map { "\($0.source.lastPathComponent) → \($0.destination.lastPathComponent)" }.joined(separator: "\n") + (plan.count > 30 ? "\n…仅显示前 30 项" : ""); a.addButton(withTitle: "执行"); a.addButton(withTitle: "取消"); if a.runModal() == .alertFirstButtonReturn { mutate("批量重命名") { try FileOperations.applyRename(plan); return plan.filter { $0.source.standardizedFileURL != $0.destination.standardizedFileURL }.map { ($0.destination, $0.source) } } } }
         catch { message("无法重命名", error.localizedDescription) }
     }
-    @objc func duplicateFiles(_ sender: Any?) { let urls = active?.selectedURLs ?? []; guard !urls.isEmpty else { return }; mutate("制作副本") { for u in urls { _ = try FileOperations.duplicate(u) }; return [] } }
+    @objc func duplicateFiles(_ sender: Any?) {
+        guard let pane = active else { return }
+        let urls = pane.selectedURLs
+        guard !urls.isEmpty else { return }
+        mutate("制作副本") {
+            var lastCreated: URL?
+            for u in urls { lastCreated = try FileOperations.duplicate(u) }
+            if let lastCreated {
+                Task { @MainActor in pane.pendingSelectURL = lastCreated.standardizedFileURL }
+            }
+            return []
+        }
+    }
     @objc func trashFiles(_ sender: Any?) { let urls = active?.selectedURLs ?? []; guard !urls.isEmpty else { return }; let a = NSAlert(); a.messageText = "将 \(urls.count) 项移到废纸篓？"; a.informativeText = "可通过撤销文件操作尝试放回原处。"; a.addButton(withTitle: "移到废纸篓"); a.addButton(withTitle: "取消"); guard a.runModal() == .alertFirstButtonReturn else { return }; mutate("移到废纸篓") { var inverse: [(URL, URL)] = []; var completed: [String] = []; do { for u in urls { inverse.append((try FileOperations.trash(u), u)); completed.append(u.lastPathComponent) } } catch { throw PartialFileTaskError(underlying: error, completed: completed, inverse: inverse) }; return inverse } }
     @objc func undoFile(_ sender: Any?) {
         guard !isWorking, let inverse = nextUndoOperation() else { return }
         mutate("撤销") {
             var pending = inverse; var completed: [String] = []
             do {
-                while let (current, original) = pending.last {
-                    if (try? FileManager.default.attributesOfItem(atPath: original.path)) != nil { throw FileOperationError.collision(original) }
-                    try FileManager.default.moveItem(at: current, to: original)
-                    completed.append(original.lastPathComponent); pending.removeLast()
+                while let item = pending.last {
+                    try item.restore()
+                    completed.append(item.original.lastPathComponent); pending.removeLast()
                 }
-            } catch { throw PartialFileTaskError(underlying: error, completed: completed, inverse: pending) }
+            } catch { throw FileUndoFailure(underlying: error, pending: pending, completed: completed) }
             return []
         }
     }
@@ -996,18 +1229,106 @@ final class FileWindow: NSWindowController, NSWindowDelegate {
         mutate("编辑标签") { for u in urls { try FileOperations.setTags(values, for: u) }; return [] }
     }
     @objc func showInfo(_ sender: Any?) {
-        guard let u = active?.selectedURLs.first ?? active?.currentURL else { return }
+        guard let pane = active, let u = pane.selectedURLs.first ?? pane.requireContextDirectory() else { return }
         Task { @MainActor in
             do {
-                let e = try await Task.detached { try FileEntry.read(u) }.value
-                message(e.name, "路径：\(e.url.path)\n类型：\(e.isDirectory ? (e.isPackage ? "应用程序/程序包" : "文件夹") : "文件")\n大小：\(ByteCountFormatter.string(fromByteCount: e.size, countStyle: .file))\n修改：\(e.modified?.description ?? "未知")\n标签：\(e.tags.isEmpty ? "无" : e.tags.joined(separator: "、"))")
+                let infoText = try await Task.detached { () -> (String, String) in
+                    let e = try FileEntry.read(u)
+                    let attrs = (try? FileManager.default.attributesOfItem(atPath: u.path)) ?? [:]
+                    let created = (attrs[.creationDate] as? Date)?.description ?? "未知"
+                    let posix = (attrs[.posixPermissions] as? NSNumber).map { String(format: "%03o", $0.intValue) } ?? "—"
+                    let childSummary: String
+                    if e.isDirectory && !e.isPackage {
+                        let count = (try? FileManager.default.contentsOfDirectory(atPath: u.path).count) ?? 0
+                        childSummary = "包含项目：\(count) 项"
+                    } else {
+                        childSummary = "大小：\(ByteCountFormatter.string(fromByteCount: e.size, countStyle: .file))（\(e.size) 字节）"
+                    }
+                    let details = [
+                        "路径：\(e.url.path)",
+                        "种类：\(e.isDirectory ? (e.isPackage ? "应用程序 / 程序包" : "文件夹") : (e.url.pathExtension.isEmpty ? "文件" : "\(e.url.pathExtension.uppercased()) 文件"))",
+                        childSummary,
+                        "创建时间：\(created)",
+                        "修改时间：\(e.modified?.description ?? "未知")",
+                        "权限 (POSIX)：\(posix)",
+                        "标签：\(e.tags.isEmpty ? "无" : e.tags.joined(separator: "、"))"
+                    ].joined(separator: "\n")
+                    return (e.name, details)
+                }.value
+                let alert = NSAlert()
+                alert.messageText = infoText.0
+                alert.informativeText = infoText.1
+                alert.icon = AppIconCache.shared.iconImmediate(for: u)
+                alert.addButton(withTitle: "确定")
+                alert.addButton(withTitle: "拷贝路径")
+                alert.addButton(withTitle: "编辑标签…")
+                alert.addButton(withTitle: "在访达中显示")
+                let resp = alert.runModal()
+                if resp == .alertSecondButtonReturn {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(u.path, forType: .string)
+                    self.footer.stringValue = "✓ 已拷贝路径：\(u.path)"
+                } else if resp == .alertThirdButtonReturn {
+                    self.editTags(nil)
+                } else if resp.rawValue == NSApplication.ModalResponse.alertThirdButtonReturn.rawValue + 1 {
+                    NSWorkspace.shared.activateFileViewerSelecting([u])
+                }
             } catch { message("无法读取简介", error.localizedDescription) }
         }
     }
-    @objc func zipFiles(_ sender: Any?) { guard let p = active, !p.selectedURLs.isEmpty, let name = prompt("压缩为 ZIP", value: "归档.zip") else { return }; let urls = p.selectedURLs; do { try FileOperations.validateName(name) } catch { message("无效名称", error.localizedDescription); return }; let target = p.currentURL.appendingPathComponent(name); runTask("创建 ZIP") { try await FileOperations.createZIP(urls, at: target); return [] } }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        let currentLayout = state.workspaces.indices.contains(state.selected) ? state.workspaces[state.selected].layout : 0
+        switch menuItem.action {
+        case #selector(toggleHidden(_:)):
+            menuItem.state = (active?.hidden == true) ? .on : .off
+            return active != nil
+        case #selector(viewModeList(_:)):
+            menuItem.state = (active?.viewMode == 0) ? .on : .off
+            return active != nil
+        case #selector(viewModeIcons(_:)):
+            menuItem.state = (active?.viewMode == 1) ? .on : .off
+            return active != nil
+        case #selector(viewModeColumns(_:)):
+            menuItem.state = (active?.viewMode == 2) ? .on : .off
+            return active != nil
+        case #selector(viewModeGallery(_:)):
+            menuItem.state = (active?.viewMode == 3) ? .on : .off
+            return active != nil
+        case #selector(layoutOne(_:)):
+            menuItem.state = (currentLayout == 0) ? .on : .off
+            return true
+        case #selector(layoutTwo(_:)):
+            menuItem.state = (currentLayout == 1) ? .on : .off
+            return true
+        case #selector(layoutFour(_:)):
+            menuItem.state = (currentLayout == 5) ? .on : .off
+            return true
+        case #selector(setCurrentLayoutAsDefaultForNewWorkspace(_:)):
+            menuItem.state = (currentLayout == defaultWorkspaceLayout) ? .on : .off
+            menuItem.title = "将当前布局（\(Self.layoutNames[min(max(currentLayout, 0), Self.layoutNames.count - 1)])）设为新建工作区默认"
+            return true
+        case #selector(toggleDefaultFolderApp(_:)):
+            menuItem.state = DefaultFolderAppManager.isPaneFlowDefaultForFolders ? .on : .off
+            return true
+        case #selector(undoFile(_:)):
+            return !isWorking && !undoStack.isEmpty
+        case #selector(paste(_:)), #selector(movePaste(_:)):
+            return active?.selectedTag == nil && clipboard.pasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+        case #selector(goBack(_:)):
+            return !(active?.history.isEmpty ?? true)
+        case #selector(goForward(_:)):
+            return !(active?.forward.isEmpty ?? true)
+        case #selector(openSelectedItems(_:)), #selector(copy(_:)), #selector(cut(_:)), #selector(renameFiles(_:)), #selector(duplicateFiles(_:)), #selector(trashFiles(_:)), #selector(zipFiles(_:)), #selector(hashFiles(_:)), #selector(editTags(_:)):
+            return !(active?.selectedURLs.isEmpty ?? true)
+        default:
+            return true
+        }
+    }
+    @objc func zipFiles(_ sender: Any?) { guard let p = active, !p.selectedURLs.isEmpty, let directory = p.requireContextDirectory(), let name = prompt("压缩为 ZIP", value: "归档.zip") else { return }; let urls = p.selectedURLs; do { try FileOperations.validateName(name) } catch { message("无效名称", error.localizedDescription); return }; let target = directory.appendingPathComponent(name); runTask("创建 ZIP", operation: { try await FileOperations.createZIP(urls, at: target); return [] }, completion: { [weak self] result in if case .success = result { self?.footer.stringValue = "✓ 已创建 ZIP：\(target.path)" } }) }
     @objc func hashFiles(_ sender: Any?) { guard let u = active?.selectedURLs.first else { return }; runTask("计算 SHA-256") { let hash = try await FileOperations.sha256(u); await MainActor.run { self.message(u.lastPathComponent, hash) }; return [] } }
     @objc func stashFiles(_ sender: Any?) { for u in active?.selectedURLs ?? [] { if !state.stash.contains(u.path) { state.stash.append(u.path) } }; saveSession(); rebuildSidebar(); footer.stringValue = "暂存架现有 \(state.stash.count) 项（仅保存引用）" }
-    @objc func showStash(_ sender: Any?) { let a = NSAlert(); a.messageText = "暂存架 · \(state.stash.count) 项"; a.informativeText = state.stash.prefix(30).joined(separator: "\n"); for t in ["拷贝到当前目录", "移到当前目录", "清空引用", "取消"] { a.addButton(withTitle: t) }; let r = a.runModal(); if r == .alertFirstButtonReturn, let d = active?.currentURL { transfer(state.stash.map { URL(fileURLWithPath: $0) }, to: d, move: false) } else if r == .alertSecondButtonReturn, let d = active?.currentURL { transfer(state.stash.map { URL(fileURLWithPath: $0) }, to: d, move: true) } else if r == .alertThirdButtonReturn { state.stash = []; saveSession(); rebuildSidebar() } }
+    @objc func showStash(_ sender: Any?) { let a = NSAlert(); a.messageText = "暂存架 · \(state.stash.count) 项"; a.informativeText = state.stash.prefix(30).joined(separator: "\n"); for t in ["拷贝到当前目录", "移到当前目录", "清空引用", "取消"] { a.addButton(withTitle: t) }; let r = a.runModal(); if r == .alertFirstButtonReturn, let d = active?.requireContextDirectory() { transfer(state.stash.map { URL(fileURLWithPath: $0) }, to: d, move: false) } else if r == .alertSecondButtonReturn, let d = active?.requireContextDirectory() { transfer(state.stash.map { URL(fileURLWithPath: $0) }, to: d, move: true) } else if r == .alertThirdButtonReturn { state.stash = []; saveSession(); rebuildSidebar() } }
     @objc func showTasks(_ sender: Any?) { message("任务记录", logs.suffix(30).joined(separator: "\n") + (isWorking ? "\n当前任务执行中" : "")) }
     @objc func refreshFiles(_ sender: Any?) { active?.refresh() }
     @objc func toggleHidden(_ sender: Any?) { active?.toggleHidden() }
@@ -1020,19 +1341,11 @@ final class FileWindow: NSWindowController, NSWindowDelegate {
     // MARK: - Terminal & Editor Integration
 
     func currentTargetDirectoryForTerminal() -> URL? {
-        guard let pane = active else { return nil }
-        if pane.selectedURLs.count == 1,
-           let first = pane.selectedURLs.first,
-           let values = try? first.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey]),
-           values.isDirectory == true && values.isPackage != true {
-            return first
-        }
-        return pane.currentURL
+        active?.targetDirectoryForTerminal
     }
 
     func currentTargetURLsForEditor() -> [URL] {
-        guard let pane = active else { return [] }
-        return pane.selectedURLs.isEmpty ? [pane.currentURL] : pane.selectedURLs
+        active?.targetURLsForEditor ?? []
     }
 
     @objc func openTerminal(_ sender: Any?) {
@@ -1156,10 +1469,14 @@ final class FileWindow: NSWindowController, NSWindowDelegate {
     @objc func connectServer(_ sender: Any?) { guard let text = prompt("连接系统共享", value: "smb://", message: "由 macOS 处理 SMB / AFP / NFS 挂载；挂载后从「卷与共享」浏览。FTP/SFTP 和云盘原生连接尚未实现。"), let url = URL(string: text), ["smb", "afp", "nfs"].contains(url.scheme?.lowercased() ?? "") else { return }; NSWorkspace.shared.open(url) }
     func openWith() { let urls = active?.selectedURLs ?? []; guard !urls.isEmpty else { return }; let panel = NSOpenPanel(); panel.message = "选择用于打开所选文件的应用程序"; panel.directoryURL = URL(fileURLWithPath: "/Applications"); panel.allowedContentTypes = [.application]; if panel.runModal() == .OK, let app = panel.url { NSWorkspace.shared.open(urls, withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration()) } }
     func share() { guard let p = active, !p.selectedURLs.isEmpty else { return }; NSSharingServicePicker(items: p.selectedURLs).show(relativeTo: p.view.bounds, of: p.view, preferredEdge: .minY) }
-    @objc func showAbout(_ sender: Any?) { message("PaneFlow 0.3", "原生多窗格文件管理器 · 研究实现版\n列表 / 图标 / 分栏 / 画廊\n12 种布局 / 多工作区 / 单栏多标签页 / 彩色标签 / 快捷终端与编辑器 / 路径直达\nTab 或 ⌃1~4 切换面板；⌘⇧G 输入路径；⌘⌥2 双栏；⌘⇧. 隐藏文件。") }
+    @objc func showAbout(_ sender: Any?) {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发版"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "—"
+        message("PaneFlow \(version)（\(build)）", "原生多窗格文件管理器 · 研究实现版\n列表 / 图标 / 分栏 / 画廊\n12 种布局 / 多工作区 / 单栏多标签页 / 彩色标签 / 快捷终端与编辑器 / 路径直达\nTab 或 ⌃1~4 切换面板；⌘⇧G 输入路径；⌘⌥2 双栏；⌘⇧. 隐藏文件。")
+    }
     func stopSearch() { searchQuery?.stop(); searchQuery = nil; if let token = searchToken { NotificationCenter.default.removeObserver(token) }; searchToken = nil }
     @objc func spotlightSearch(_ sender: Any?) {
-        guard let text = prompt("聚焦搜索", message: "在当前目录及其子目录按文件名查询系统索引。索引禁用或尚未完成时可能没有结果。"), !text.isEmpty, let directory = active?.currentURL else { return }
+        guard let directory = active?.requireContextDirectory(), let text = prompt("聚焦搜索", message: "在当前目录及其子目录按文件名查询系统索引。索引禁用或尚未完成时可能没有结果。"), !text.isEmpty else { return }
         stopSearch(); let query = NSMetadataQuery(); query.searchScopes = [directory.path]; query.predicate = NSPredicate(format: "%K CONTAINS[cd] %@", NSMetadataItemFSNameKey, text)
         searchQuery = query
         searchToken = NotificationCenter.default.addObserver(forName: .NSMetadataQueryDidFinishGathering, object: query, queue: .main) { [weak self] _ in
@@ -1169,11 +1486,23 @@ final class FileWindow: NSWindowController, NSWindowDelegate {
     }
     var searchResults: [URL] = []
     func presentSearch(_ urls: [URL], term: String) {
+        searchPanel?.close()
         searchResults = urls; let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 720, height: 500), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false); panel.title = "搜索「\(term)」· \(urls.count) 项"
+        panel.isReleasedWhenClosed = false
         let scroll = NSScrollView(); let stack = NSStackView(); stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 5; stack.translatesAutoresizingMaskIntoConstraints = false; scroll.documentView = stack; scroll.hasVerticalScroller = true; panel.contentView = scroll; stack.widthAnchor.constraint(equalTo: scroll.widthAnchor).isActive = true
         for (i, url) in urls.prefix(500).enumerated() { let b = button(url.path, #selector(openSearchResult(_:))); b.tag = i; b.isBordered = false; stack.addArrangedSubview(b) }
         if urls.isEmpty { stack.addArrangedSubview(NSTextField(labelWithString: "没有索引结果。请检查 Spotlight 索引状态。")) }; if urls.count > 500 { stack.addArrangedSubview(NSTextField(labelWithString: "只展示前 500 项，请缩小搜索范围。")) }
         searchPanel = panel; panel.center(); panel.makeKeyAndOrderFront(nil); footer.stringValue = "搜索完成：\(urls.count) 项"
     }
-    @objc func openSearchResult(_ sender: NSButton) { guard searchResults.indices.contains(sender.tag) else { return }; active?.navigate(searchResults[sender.tag].deletingLastPathComponent()); searchPanel?.close() }
+    @objc func openSearchResult(_ sender: NSButton) {
+        guard searchResults.indices.contains(sender.tag), let pane = active else { return }
+        let target = searchResults[sender.tag].standardizedFileURL
+        guard FileManager.default.fileExists(atPath: target.path) else {
+            footer.stringValue = "搜索结果已不存在：\(target.lastPathComponent)"
+            return
+        }
+        pane.pendingSelectURL = target
+        pane.navigate(target.deletingLastPathComponent())
+        searchPanel?.close()
+    }
 }
