@@ -1,0 +1,9 @@
+.DS_Store
+PaneFlow/.build/
+PaneFlow/dist/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+# Local reverse-engineering exports, screenshots, samples and old test applications.
+research/evidence/
