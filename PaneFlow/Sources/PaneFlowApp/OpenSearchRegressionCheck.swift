@@ -2,11 +2,11 @@ import AppKit
 import PaneFlowCore
 
 /// Exercises real selection and result actions with generated files and a captured open boundary.
-@MainActor enum FinderOpenSearchRegressionCheck {
+@MainActor enum OpenSearchRegressionCheck {
     static func run(_ original: FileWindow, fixture: URL, check: (Bool, String) -> Void) async throws {
         guard SmokeCheck.output != nil else { return }
         let fm = FileManager.default
-        let root = fixture.appendingPathComponent("访达打开与搜索回归", isDirectory: true)
+        let root = fixture.appendingPathComponent("打开与搜索回归", isDirectory: true)
         let origin = root.appendingPathComponent("origin", isDirectory: true)
         let documents = root.appendingPathComponent("Documents", isDirectory: true)
         let firstFolder = documents.appendingPathComponent("first", isDirectory: true)
@@ -15,7 +15,7 @@ import PaneFlowCore
         let first = documents.appendingPathComponent("a.txt"), second = documents.appendingPathComponent("b.txt")
         try Data("first".utf8).write(to: first); try Data("second".utf8).write(to: second)
         func locations(_ urls: [URL]) -> Set<URL> { Set(urls.map(DropPolicy.canonical)) }
-        func checkAction(_ result: Bool, _ name: String) { check(result, "finder open/search: " + name) }
+        func checkAction(_ result: Bool, _ name: String) { check(result, "open/search: " + name) }
         func wait(_ predicate: () -> Bool) async -> Bool {
             for _ in 0..<140 {
                 if predicate() { return true }

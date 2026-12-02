@@ -1,7 +1,6 @@
 import AppKit
 
 // Original vector artwork. All coordinates are authored in a 1024-point canvas.
-// No Apple / Finder artwork or SF Symbol is embedded in this app icon.
 let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
 try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
 func color(_ hex: Int, _ alpha: CGFloat = 1) -> NSColor {

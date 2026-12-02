@@ -1,12 +1,12 @@
 import AppKit
 import PaneFlowCore
 
-/// Scoped integration checks. Never launches Finder or changes a real default application.
-@MainActor enum FinderIntegrationRegressionCheck {
+/// Checks integration targets without launching external applications or setting system defaults.
+@MainActor enum IntegrationRegressionCheck {
     static func run(_ originalController: FileWindow, fixture: URL, check: (Bool, String) -> Void) async throws {
         guard SmokeCheck.output != nil else { return }
         let fm = FileManager.default
-        let root = fixture.appendingPathComponent("访达集成回归", isDirectory: true)
+        let root = fixture.appendingPathComponent("系统集成回归", isDirectory: true)
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         func directory(_ name: String) throws -> URL {
             let url = root.appendingPathComponent(name, isDirectory: true)
@@ -18,7 +18,7 @@ import PaneFlowCore
         }
         func same(_ a: URL?, _ b: URL) -> Bool { a.map(DropPolicy.canonical) == DropPolicy.canonical(b) }
         func locations(_ urls: [URL]) -> Set<URL> { Set(urls.map(DropPolicy.canonical)) }
-        func verify(_ passed: Bool, _ title: String) { check(passed, "finder integration: " + title) }
+        func verify(_ passed: Bool, _ title: String) { check(passed, "system integration: " + title) }
         func tags(_ url: URL) throws -> [String] { try URL(fileURLWithPath: url.path).resourceValues(forKeys: [.tagNamesKey]).tagNames ?? [] }
 
         let board = NSPasteboard.withUniqueName()
@@ -66,8 +66,8 @@ import PaneFlowCore
         verify(controller.state.favorites.contains(documents.path) && !controller.state.favorites.contains(origin.path), "favorite command uses the displayed folder")
         let blank = NSMenu(); pane.menuWillOpen(blank)
         let reveal = blank.items.first { $0.representedObject as? String == "revealCurrent" }
-        let finderTargets = reveal?.submenu?.items.first?.representedObject as? [URL]
-        verify(finderTargets.map(locations) == locations([documents]), "blank Finder submenu carries the displayed folder")
+        let revealTargets = reveal?.submenu?.items.first?.representedObject as? [URL]
+        verify(revealTargets.map(locations) == locations([documents]), "blank-area reveal submenu carries the displayed folder")
         board.clearContents(); board.writeObjects([templateURL as NSURL])
         pane.diagnosticSelect([work])
         let selectedFolderMenu = NSMenu(); pane.menuWillOpen(selectedFolderMenu)
@@ -164,14 +164,14 @@ import PaneFlowCore
         verify(preferences == [true] && controller.footer.stringValue.contains("未能更改") && !controller.footer.stringValue.hasPrefix("✓"), "denied PaneFlow-default callback shows failure")
         _ = pane.perform(NSSelectorFromString("setFinderAsDefaultOpener:"), with: nil)
         try await Task.sleep(nanoseconds: 100_000_000)
-        verify(preferences == [true, false] && controller.footer.stringValue.contains("未能更改"), "denied Finder-default callback shows failure")
+        verify(preferences == [true, false] && controller.footer.stringValue.contains("未能更改"), "denied system-default callback shows failure")
         pane.defaultFolderAppSetter = { prefer, completion in preferences.append(prefer); completion(true) }
         _ = pane.perform(NSSelectorFromString("setPaneFlowAsDefaultOpener:"), with: nil)
         try await Task.sleep(nanoseconds: 100_000_000)
         verify(controller.footer.stringValue.contains("✓ 已将 PaneFlow"), "successful default callback reports success")
         _ = pane.perform(NSSelectorFromString("setFinderAsDefaultOpener:"), with: nil)
         try await Task.sleep(nanoseconds: 100_000_000)
-        verify(controller.footer.stringValue.contains("✓ 已恢复使用"), "successful Finder callback reports success")
+        verify(controller.footer.stringValue.contains("✓ 已恢复使用"), "successful system-default callback reports success")
         pane.defaultFolderAppSetter = nil
     }
 

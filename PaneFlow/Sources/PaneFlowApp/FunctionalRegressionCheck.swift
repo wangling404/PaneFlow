@@ -273,7 +273,7 @@ import PaneFlowCore
         await paste(to: copyDstDir)
         check(fm.fileExists(atPath: copyItem.path) && fm.fileExists(atPath: copyDstDir.appendingPathComponent("copy-item.txt").path), "regression: copy and paste keeps source and creates destination copy")
 
-        // Copy & Paste in the same directory creates "副本" like Finder
+        // Copy and paste in the same directory creates a distinct duplicate.
         sourceWindow.copy(nil)
         sourceWindow.paste(nil)
         _ = await waitUntil { !sourceWindow.isWorking }
@@ -507,7 +507,7 @@ import PaneFlowCore
         }
         try writeRawTags([oldTag + "\n6", "Other\n0"])
         try TagColorHelper.renameTag(oldTag, to: newTag, on: colorFile)
-        check(Set(try readRawTags()) == Set([newTag + "\n6", "Other\n0"]), "regression: tag rename preserves Finder color and unrelated tag")
+        check(Set(try readRawTags()) == Set([newTag + "\n6", "Other\n0"]), "regression: tag rename preserves the system tag color and unrelated tag")
         try writeRawTags([oldTag + "\n6", newTag + "\n4", "Other\n0"])
         try TagColorHelper.renameTag(oldTag, to: newTag, on: colorFile)
         check(Set(try readRawTags()) == Set([newTag + "\n4", "Other\n0"]), "regression: merging tags retains destination color without duplicate")

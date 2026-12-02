@@ -97,9 +97,9 @@ enum SmokeCheck {
             try await FunctionalRegressionCheck.run(controller, fixture: fixture, check: check)
             try await PathRegressionCheck.run(controller, fixture: fixture, check: check)
             try await SafetyRegressionCheck.run(controller, fixture: fixture, check: check)
-            try await FinderViewRegressionCheck.run(controller, fixture: fixture, check: check)
-            try await FinderIntegrationRegressionCheck.run(controller, fixture: fixture, check: check)
-            try await FinderOpenSearchRegressionCheck.run(controller, fixture: fixture, check: check)
+            try await ViewRegressionCheck.run(controller, fixture: fixture, check: check)
+            try await IntegrationRegressionCheck.run(controller, fixture: fixture, check: check)
+            try await OpenSearchRegressionCheck.run(controller, fixture: fixture, check: check)
             check(controller.window?.nextResponder === controller && controller.responds(to: NSSelectorFromString("newFolder:")), "window controller responder chain")
             controller.transfer([fixture.appendingPathComponent("project.json")], to: fixture.appendingPathComponent("归档"), move: true)
             while controller.isWorking { try await Task.sleep(nanoseconds: 50_000_000) }

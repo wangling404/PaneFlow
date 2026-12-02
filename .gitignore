@@ -5,5 +5,5 @@ PaneFlow/dist/
 DerivedData/
 xcuserdata/
 *.xcuserstate
-# Local reverse-engineering exports, screenshots, samples and old test applications.
+# Local investigation logs, screenshots, samples and test applications.
 research/evidence/

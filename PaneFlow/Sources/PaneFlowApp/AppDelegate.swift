@@ -1083,7 +1083,7 @@ final class FileWindow: NSWindowController, NSWindowDelegate, NSMenuItemValidati
             do {
                 for source in urls {
                     if DropPolicy.isSameFolder(source, directory) {
-                        // Like Finder: moving into the same folder is a no-op, copying creates a “副本”.
+                        // Moving within the same folder is a no-op; copying there creates a duplicate.
                         // The (source, source) pair lets cut/paste consume the clipboard; recordUndo drops it.
                         if move { inverse.append((source, source)) } else { _ = try FileOperations.duplicate(source) }
                         completed.append(source.lastPathComponent); continue
@@ -1396,7 +1396,7 @@ final class FileWindow: NSWindowController, NSWindowDelegate, NSMenuItemValidati
         let targets = currentTargetURLsForEditor()
         guard !targets.isEmpty else { return }
         let panel = NSOpenPanel()
-        panel.message = "选择用于打开文件夹/文件的编辑器（如 Cursor、Antigravity、VS Code、Xcode 等），选择后将记为默认编辑器"
+        panel.message = "选择用于打开文件夹或文件的编辑器。所选应用将记为默认编辑器。"
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
         panel.allowedContentTypes = [.application]
         guard panel.runModal() == .OK, let editorURL = panel.url else { return }

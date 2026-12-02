@@ -56,7 +56,7 @@ enum DropPolicy {
         else { move = urls.allSatisfy { sameVolume($0, destination) } }
         if move && !canMove { move = false }
         if !move && !canCopy { if canMove { move = true } else { return [] } }
-        // Moving items onto the folder that already contains them does nothing (like Finder).
+        // Moving items onto the folder that already contains them does nothing.
         if move && urls.allSatisfy({ isSameFolder($0, destination) }) { return [] }
         return move ? .move : .copy
     }

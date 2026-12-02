@@ -4,7 +4,7 @@ Swift 5 language, macOS 13+. All public types live in `PaneFlowCore`.
 
 * `FileEntry`: `Identifiable` (`id: URL`), `Hashable`, `Sendable`. Fields: `url`, `name`, `isDirectory`, `isPackage`, `isSymbolicLink`, `size: Int64`, `modified: Date?`, `tags: [String]`. `try FileEntry.read(url)` reads resource metadata.
 * `try await DirectoryScanner.scan(url, showHidden: false, sort: .name, ascending: true)` returns one directory level. Directory and URL metadata enumeration and sorting run in a detached worker; caller cancellation propagates. It skips items that disappear or whose individual metadata cannot be read. Directory-level access failures throw. It does not load icons or thumbnails, compute recursive folder sizes, or run remote probes. Check the caller's generation token before applying a result after navigation.
-* `FileSort: String, CaseIterable, Codable`: `.name`, `.modified`, `.size`, `.kind`. `DirectoryScanner.sorted(entries, by: sort, ascending: true)` keeps real folders before ordinary items and uses Finder-like numeric name ordering.
+* `FileSort: String, CaseIterable, Codable`: `.name`, `.modified`, `.size`, `.kind`. `DirectoryScanner.sorted(entries, by: sort, ascending: true)` keeps real folders before ordinary items and uses natural numeric name ordering.
 * `try DirectoryWatcher(url: url) { ... }` watches that folder only, coalesces changes for 150 ms and calls back on the main queue. Retain it for the visible pane. `cancel()` closes the descriptor asynchronously through DispatchSource; deinit cancels as well. This is not recursive watching.
 
 Synchronous file mutations below are intended for a background worker. They do not silently overwrite existing destinations and return the resulting URL. The caller owns task UX, operation history and undo. FileManager copying/moving itself is not cancellable or transactional.
@@ -30,4 +30,4 @@ try FileOperations.setTags(["工作"], for: sourceURL)
 
 Cancellation is cooperative: directory enumeration, sorting, an individual file read, and a FileManager staging copy must return before cancellation can be observed. ZIP checks between staged sources and during ditto execution; it cannot interrupt a single staging copy. Copies and ZIP preserve symbolic links rather than expanding their targets. Different selected sources with identical leaf names are rejected during ZIP staging without publishing an archive.
 
-The core does not elevate permissions, follow protected-folder workarounds, implement cloud-provider authentication, replace Finder, or modify application defaults.
+The core does not elevate permissions, follow protected-folder workarounds, implement cloud-provider authentication, or modify application defaults.

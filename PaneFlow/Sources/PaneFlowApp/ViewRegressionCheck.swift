@@ -1,12 +1,12 @@
 import AppKit
 import PaneFlowCore
 
-/// Reproduces the Finder comparison cases using native selection delegates and real file watchers.
-@MainActor enum FinderViewRegressionCheck {
+/// Checks selection and navigation using native delegates and file watchers.
+@MainActor enum ViewRegressionCheck {
     static func run(_ originalController: FileWindow, fixture: URL, check: (Bool, String) -> Void) async throws {
         guard SmokeCheck.output != nil else { return }
         let fm = FileManager.default
-        let root = fixture.appendingPathComponent("访达视图回归", isDirectory: true)
+        let root = fixture.appendingPathComponent("视图回归", isDirectory: true)
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         func directory(_ name: String) throws -> URL {
             let u = root.appendingPathComponent(name, isDirectory: true)
@@ -22,7 +22,7 @@ import PaneFlowCore
         func selected(_ pane: BrowserPane, _ urls: [URL]) -> Bool {
             Set(pane.selectedURLs.map(FileSelection.key)) == Set(urls.map(FileSelection.key))
         }
-        func checkView(_ condition: Bool, _ label: String) { check(condition, "Finder view regression: " + label) }
+        func checkView(_ condition: Bool, _ label: String) { check(condition, "view regression: " + label) }
         let keyOpen = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: 0, context: nil, characters: "o", charactersIgnoringModifiers: "o", isARepeat: false, keyCode: 31)
         let keyDown = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: 0, context: nil, characters: "\u{F701}", charactersIgnoringModifiers: "\u{F701}", isARepeat: false, keyCode: 125)
         let doubleClick = NSEvent.mouseEvent(with: .leftMouseUp, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: 0, context: nil, eventNumber: 1, clickCount: 2, pressure: 0)
